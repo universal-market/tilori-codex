@@ -1,0 +1,17 @@
+#!/bin/sh
+set -eu
+case "$0" in
+  */*) here=${0%/*} ;;
+  *) here=. ;;
+esac
+if command -v bun >/dev/null 2>&1; then
+  exec bun --no-env-file --config=/dev/null "$here/tilori-mcp.js" "$@"
+elif [ -n "${HOME:-}" ] && [ -x "$HOME/.bun/bin/bun" ]; then
+  exec "$HOME/.bun/bin/bun" --no-env-file --config=/dev/null "$here/tilori-mcp.js" "$@"
+elif [ -x "/opt/homebrew/bin/bun" ]; then
+  exec /opt/homebrew/bin/bun --no-env-file --config=/dev/null "$here/tilori-mcp.js" "$@"
+elif [ -x "/usr/local/bin/bun" ]; then
+  exec /usr/local/bin/bun --no-env-file --config=/dev/null "$here/tilori-mcp.js" "$@"
+fi
+echo 'Tilori requires Bun 1.2+; install Bun and restart Codex.' >&2
+exit 1

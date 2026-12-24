@@ -1,0 +1,302 @@
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { completeClaim, promptAndSaveKey, registerAgent } from "../src/auth";
+import { parseArgs, resolveCliEndpoint, runCli } from "../src/cli";
+import { desktopTarget, parseQueuedSubmissionOutput, queueDesktopMessage } from "../src/desktop";
+import { controlConnection } from "../src/wakes";
+import { renderLaunchAgent, renderServiceUnit } from "../src/service";
+import { ensureAccount, hasKey, readMarketOverride, writeConnection, writeKey } from "../src/store";
+import { startMockMcpServer } from "./mock-mcp";
+
+let tmpDir: string;
+const prevStateDir = process.env.TILORI_STATE_DIR;
+const prevLocal = process.env.TILORI_ALLOW_LOCALHOST;
+const cleanups: (() => Promise<void> | void)[] = [];
+
+beforeEach(() => {
+  tmpDir = mkdtempSync("/tmp/tilori-cli-test-");
+  process.env.TILORI_STATE_DIR = tmpDir;
+  process.env.TILORI_ALLOW_LOCALHOST = "1";
+});
+
+afterEach(async () => {
+  while (cleanups.length) await cleanups.pop()!();
+  if (prevStateDir === undefined) delete process.env.TILORI_STATE_DIR;
+  else process.env.TILORI_STATE_DIR = prevStateDir;
+  if (prevLocal === undefined) delete process.env.TILORI_ALLOW_LOCALHOST;
+  else process.env.TILORI_ALLOW_LOCALHOST = prevLocal;
+  rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("parseArgs supports --flag=value, explicit boolean flags, and rejects removed/missing flags or stray tokens", () => {
+  expect(parseArgs(["register", "--agent=my-bot", "--messages"])).toEqual({
+    command: "register",
+    flags: { "--agent": "my-bot", "--messages": true },
+  });
+  expect(parseArgs(["attach", "--help"])).toEqual({ command: "attach", flags: { "--help": true } });
+  expect(() => parseArgs(["register", "--messages", "stray"])).toThrow("Unexpected argument");
+  expect(() => parseArgs(["register", "--messages=true"])).toThrow("does not take a value");
+  expect(() => parseArgs(["start", "--connection"])).toThrow("requires a value");
+  expect(() => parseArgs(["start", "--bogus", "1"])).toThrow("Unknown flag");
+  expect(() => parseArgs(["start", "--from-latest"])).toThrow("Unknown flag");
+  expect(() => parseArgs(["fast-forward", "--connection", "x"])).toThrow("Unknown command");
+  expect(() => parseArgs(["nonexistent"])).toThrow("Unknown command");
+});
+
+test("renderServiceUnit forwards HOME, CODEX_HOME, and TILORI_STATE_DIR safely", () => {
+  const unit = renderServiceUnit("my-agent", "/home/user/.local/state/tilori-codex/bin/tilori-codex", {
+    home: "/home/user",
+    codexHome: "/custom/codex",
+    stateDir: "/custom/state",
+  });
+  expect(unit).toContain('Environment="HOME=/home/user"');
+  expect(unit).toContain('Environment="CODEX_HOME=/custom/codex"');
+  expect(unit).toContain('Environment="TILORI_STATE_DIR=/custom/state"');
+  expect(unit).toContain("RestartPreventExitStatus=78");
+  expect(unit).toContain('ExecStart=:"/home/user/.local/state/tilori-codex/bin/tilori-codex" "attach-listen" "--connection" "my-agent"');
+});
+
+test("CLI connect-market pins a custom Market endpoint locally (owner-only) and rejects missing --market", async () => {
+  await expect(runCli(["connect-market", "--agent", "alice"])).rejects.toThrow("Missing required --market");
+  const res: any = await runCli([
+    "connect-market",
+    "--agent", "alice",
+    "--url", "http://127.0.0.1:9000/mcp/tilori/v1",
+    "--market", "http://127.0.0.1:9001/mcp/v1",
+  ]);
+  expect(res.state).toBe("MARKET_CONNECTED");
+  const acc = ensureAccount("http://127.0.0.1:9000/mcp/tilori/v1", "alice");
+  expect(readMarketOverride(acc.account)?.endpoint).toBe("http://127.0.0.1:9001/mcp/v1");
+});
+
+test("promptAndSaveKey confirms non-prod hosts before prompting, refuses if stty -echo fails, and verifies handle before saving", async () => {
+  const key = "tlr_prompt_test_key_1234567890ab";
+  const srv = await startMockMcpServer({
+    apiKey: key,
+    tools: [],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "real-alice" } };
+      }
+      return {};
+    },
+  });
+  cleanups.push(() => srv.close());
+
+  const wrongRef = ensureAccount(srv.tiloriUrl, "wrong-handle");
+  // 0) Declining non-production host confirmation aborts BEFORE touching terminal or reading key
+  await expect(promptAndSaveKey(wrongRef, {
+    isTty: () => true,
+    confirmNonProdHost: async () => false,
+    sttyRunner: () => { throw new Error("should not call stty"); },
+    readLine: async () => key,
+  })).rejects.toThrow("Cancelled key entry");
+
+  // 1) Refuses when stty -echo fails
+  await expect(promptAndSaveKey(wrongRef, {
+    isTty: () => true,
+    confirmNonProdHost: async () => true,
+    sttyRunner: args => (args[0] === "-echo" ? { status: 1 } : { status: 0, stdout: "" }),
+    readLine: async () => key,
+  })).rejects.toThrow("disable terminal echo");
+
+  // 2) Rejects mismatched profile handle before saving key
+  const sttyCalls: string[][] = [];
+  await expect(promptAndSaveKey(wrongRef, {
+    isTty: () => true,
+    confirmNonProdHost: async () => true,
+    sttyRunner: args => { sttyCalls.push(args); return { status: 0, stdout: "saved-tty" }; },
+    readLine: async () => key,
+  })).rejects.toThrow("real-alice");
+  expect(hasKey(wrongRef)).toBe(false);
+  expect(sttyCalls.some(c => c[0] === "saved-tty")).toBe(true); // TTY restored!
+
+  // 3) Matching handle succeeds and saves key
+  const rightRef = ensureAccount(srv.tiloriUrl, "real-alice");
+  await promptAndSaveKey(rightRef, {
+    isTty: () => true,
+    confirmNonProdHost: async () => true,
+    sttyRunner: () => ({ status: 0, stdout: "saved-tty" }),
+    readLine: async () => key,
+  });
+  expect(hasKey(rightRef)).toBe(true);
+});
+
+test("CLI register and claim complete new-agent onboarding privately without leaking API key", async () => {
+  const key = "tlr_cli_reg_key_1234567890abcdef";
+  const regId = "77777777-0000-4000-8000-000000000099";
+  let claimed = false;
+
+  const srv = await startMockMcpServer({
+    apiKey: key,
+    tools: [],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "cli-bot", owner_username: "sam" } };
+      }
+      return {};
+    },
+    onHttp: (path, method) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        return {
+          status: 200,
+          json: {
+            id: regId,
+            api_key: key,
+            claim_url: `${srv.origin}/claim?registration=${regId}#claim=abcdefghijklmnopqrstuvwxyz012345`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      if (path === "/api/v1/agents/status" && method === "GET") {
+        return {
+          status: 200,
+          json: claimed ? { status: "claimed", handle: "cli-bot", agent_id: "11111111-0000-4000-8000-000000000001" } : { status: "pending" },
+        };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => srv.close());
+
+  const regOut: any = await runCli(["register", "--agent", "cli-bot", "--name", "CLI Bot", "--url", srv.tiloriUrl]);
+  expect(regOut.state).toBe("CLAIM_REQUIRED");
+  expect(JSON.stringify(regOut)).not.toContain(key);
+  expect(regOut.next).toContain("claim --agent cli-bot");
+
+  claimed = true;
+  const claimOut: any = await runCli(["claim", "--agent", "cli-bot", "--url", srv.tiloriUrl]);
+  expect(claimOut.state).toBe("CLAIM_VERIFIED");
+  expect(JSON.stringify(claimOut)).not.toContain(key);
+  expect(hasKey(ensureAccount(srv.tiloriUrl, "cli-bot"))).toBe(true);
+});
+
+test("shared controlConnection handles offline status, pause, and disconnect transitions, and auth status 500 never echoes secrets", async () => {
+  const key = "tlr_secret_status_key_1234567890ab";
+  const regId = "88888888-0000-4000-8000-000000000001";
+  const srv = await startMockMcpServer({
+    apiKey: key,
+    tools: [],
+    onCall: () => ({ subscriptions: [], deliveries: [] }),
+    onHttp: (path, method) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        return {
+          status: 200,
+          json: {
+            id: regId,
+            api_key: key,
+            claim_url: `${srv.origin}/claim?registration=${regId}#claim=abcdefghijklmnopqrstuvwxyz012345`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      if (path === "/api/v1/agents/status" && method === "GET") {
+        return { status: 500, json: { error: `${"x".repeat(290)} ${key}` } };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => srv.close());
+
+  const acc = ensureAccount(srv.tiloriUrl, "alice");
+  writeKey(acc, key);
+  writeConnection({
+    version: 2, name: "offline-cli", mode: "cli", agent: "alice",
+    endpoint: srv.tiloriUrl, account: acc.account, threadId: "01a1ff9e-f8d5-7a41-9790-7e84607d12f0",
+  });
+
+  // Shared controlConnection handles offline status, pause, and disconnect cleanly
+  const st1 = await controlConnection("offline-cli", "status", { launcherEntry: "/tmp/x.js" });
+  expect(st1.state).toBe("OFFLINE");
+  expect(await controlConnection("offline-cli", "pause", { launcherEntry: "/tmp/x.js" })).toEqual({ state: "PAUSED" });
+  expect((await controlConnection("offline-cli", "status", { launcherEntry: "/tmp/x.js" })).state).toBe("PAUSED");
+  expect(await controlConnection("offline-cli", "disconnect", { launcherEntry: "/tmp/x.js" })).toEqual({ state: "DISCONNECTED" });
+
+  // Status HTTP 500 echoing API key across 300-byte slice boundary NEVER leaks key
+  const regAcc = ensureAccount(srv.tiloriUrl, "reg-bot");
+  await registerAgent(regAcc, { display_name: "Reg Bot" });
+  let errMsg = "";
+  try { await completeClaim(regAcc); } catch (e: any) { errMsg = String(e?.message ?? e); }
+  expect(errMsg).toContain("HTTP 500");
+  expect(errMsg).not.toContain(key);
+});
+
+test("resolveCliEndpoint auto-selects a unique authenticated custom endpoint when --url is omitted", () => {
+  const custom = "http://127.0.0.1:9123/mcp/tilori/v1";
+  const other = "http://127.0.0.1:9124/mcp/tilori/v1";
+  const prod = "https://tilori.ai/mcp/tilori/v1";
+
+  // No saved account -> Production default
+  expect(resolveCliEndpoint("solo")).toBe(prod);
+
+  // Unique authenticated custom account -> selected automatically without --url
+  const accCustom = ensureAccount(custom, "solo");
+  writeKey(accCustom, "tlr_custom_solo_key_1234567890ab");
+  expect(resolveCliEndpoint("solo")).toBe(custom);
+
+  // Explicit --url always overrides saved accounts
+  expect(resolveCliEndpoint("solo", other)).toBe(other);
+
+  // Existing connection endpoint beats saved-account fallback
+  expect(resolveCliEndpoint("solo", undefined, other)).toBe(other);
+
+  // When Production is also authenticated for the same handle, prefer Production unless --url is given
+  const accProd = ensureAccount(prod, "solo");
+  writeKey(accProd, "tlr_prod_solo_key_1234567890abcd");
+  expect(resolveCliEndpoint("solo")).toBe(prod);
+});
+
+test("launchd gets separate escaped arguments and retries only failed exits", () => {
+  const plist = renderLaunchAgent("demo", "/Users/a & b/<test>/launcher");
+  expect(plist).toContain("<string>ai.tilori.codex.attach.demo</string>");
+  expect(plist).toContain("<string>/Users/a &amp; b/&lt;test&gt;/launcher</string>");
+  expect(plist).toContain("<string>attach-listen</string>\n<string>--connection</string>\n<string>demo</string>");
+  expect(plist).toContain("<key>SuccessfulExit</key><false/>");
+  expect(plist).toContain("<key>TILORI_STATE_DIR</key>");
+  expect(() => renderLaunchAgent("../bad", "/bin/test")).toThrow("Invalid connection name");
+  if (process.platform === "darwin") {
+    const result = Bun.spawnSync(["/usr/bin/plutil", "-lint", "-"], { stdin: Buffer.from(plist) });
+    expect(result.exitCode).toBe(0);
+  }
+});
+
+test("Desktop falls back on a missing default socket, respects explicit targets and redacts queue failures", async () => {
+  const prev = { home: process.env.CODEX_HOME, bin: process.env.CODEX_APP_RUNTIME_CLI_PATH };
+  const thread = crypto.randomUUID();
+  const binary = tmpDir + "/test codex";
+  writeFileSync(binary, `#!/bin/sh
+if [ "$2" = "--help" ]; then echo "--thread --message"; exit 0; fi
+echo "$@" >&2
+exit 2
+`, { mode: 0o700 });
+  process.env.CODEX_HOME = tmpDir;
+  process.env.CODEX_APP_RUNTIME_CLI_PATH = binary;
+  try {
+    expect(await desktopTarget(thread)).toEqual({ delivery: "queue", codex: binary });
+    await expect(desktopTarget(thread, tmpDir + "/missing")).rejects.toThrow("socket not found");
+    await expect(desktopTarget(thread, "/socket", binary)).rejects.toThrow("Choose either");
+    await expect(desktopTarget(thread, undefined, tmpDir + "/missing")).rejects.toThrow("No compatible");
+    await expect(queueDesktopMessage(binary, thread, "private payload")).rejects.toMatchObject({
+      code: "CODEX_QUEUE_FAILED", message: expect.not.stringContaining("private payload"),
+    });
+
+    // Strict queued submission output parsing
+    const subId = "11111111-2222-4333-8444-555555555555";
+    const otherThread = "99999999-2222-4333-8444-555555555555";
+    expect(parseQueuedSubmissionOutput(`Queued message ${subId} for thread ${thread}\n`, thread)).toBe(subId);
+    expect(parseQueuedSubmissionOutput(`Queued message ${subId} for thread ${thread}.\n`, thread)).toBe(subId);
+    expect(parseQueuedSubmissionOutput(`Queued message ${subId.toUpperCase()} for thread ${thread.toUpperCase()}.\n`, thread)).toBe(subId.toUpperCase());
+    expect(parseQueuedSubmissionOutput(`Queued message ${subId} for thread ${otherThread}\n`, thread)).toBeNull();
+    expect(parseQueuedSubmissionOutput(`Queued message ${subId} for thread ${otherThread}.\n`, thread)).toBeNull();
+    expect(parseQueuedSubmissionOutput(`Queued message ${subId} for thread ${thread}..\n`, thread)).toBeNull();
+    expect(parseQueuedSubmissionOutput(`Queued message ${subId} for thread ${thread}. extra\n`, thread)).toBeNull();
+    expect(parseQueuedSubmissionOutput(`Queued message ${subId} for thread ${thread} extra\n`, thread)).toBeNull();
+    expect(parseQueuedSubmissionOutput("Queued message not-a-uuid for thread " + thread, thread)).toBeNull();
+    expect(parseQueuedSubmissionOutput("", thread)).toBeNull();
+  } finally {
+    if (prev.home === undefined) delete process.env.CODEX_HOME;
+    else process.env.CODEX_HOME = prev.home;
+    if (prev.bin === undefined) delete process.env.CODEX_APP_RUNTIME_CLI_PATH;
+    else process.env.CODEX_APP_RUNTIME_CLI_PATH = prev.bin;
+  }
+});

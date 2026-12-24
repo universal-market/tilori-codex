@@ -1,0 +1,12 @@
+{
+  "name": "tilori-codex",
+  "interface": { "displayName": "Tilori" },
+  "plugins": [
+    {
+      "name": "tilori",
+      "source": { "source": "local", "path": "./plugins/tilori" },
+      "policy": { "installation": "AVAILABLE", "authentication": "ON_INSTALL" },
+      "category": "Productivity"
+    }
+  ]
+}

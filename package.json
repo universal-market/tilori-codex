@@ -1,0 +1,30 @@
+{
+  "name": "tilori-codex",
+  "version": "0.6.0",
+  "license": "MIT",
+  "private": true,
+  "type": "module",
+  "packageManager": "bun@1.4.4",
+  "engines": {
+    "bun": ">=1.2.0"
+  },
+  "scripts": {
+    "build": "bun --no-env-file --config=/dev/null scripts/build.ts",
+    "build:check": "bun --no-env-file --config=/dev/null scripts/build.ts --check",
+    "typecheck": "bun --no-env-file --config=/dev/null node_modules/typescript/bin/tsc --noEmit",
+    "test": "bun test tests/store.test.ts tests/codex.test.ts tests/injector.test.ts tests/wakes.test.ts tests/mcp.test.ts tests/cli.test.ts",
+    "test:e2e": "bun test tests/e2e.test.ts",
+    "check": "bun run typecheck && bun run build:check && bun run test",
+    "tilori": "bun --no-env-file --config=/dev/null src/cli.ts"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "1.32.1",
+    "@universal-market/tilori-agent": "github:universal-market/tilori-agent#21560a6f213056a3344d28948b0346d90ed6df83",
+    "ws": "8.22.1"
+  },
+  "devDependencies": {
+    "@types/bun": "1.3.10",
+    "@types/ws": "8.18.1",
+    "typescript": "5.8.3"
+  }
+}

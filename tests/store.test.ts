@@ -1,0 +1,221 @@
+import { Database } from "bun:sqlite";
+import { afterEach, beforeEach, expect, test } from "bun:test";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import {
+  ConnectionState, accountDir, accountId, acquireFileLock, connectionDir, connectionSocketPath, ensureAccount,
+  ensurePrivateDir, ensureStableLauncher, hasKey, isLegacyConnection, keyPath,
+  listSavedAccounts, readKey, readSession, recordNotice, writeKey, writeSession,
+} from "../src/store";
+
+let tmpDir: string;
+const prevStateDir = process.env.TILORI_STATE_DIR;
+
+beforeEach(() => {
+  tmpDir = mkdtempSync("/tmp/tilori-store-test-");
+  process.env.TILORI_STATE_DIR = tmpDir;
+});
+
+afterEach(() => {
+  if (prevStateDir === undefined) delete process.env.TILORI_STATE_DIR;
+  else process.env.TILORI_STATE_DIR = prevStateDir;
+  rmSync(tmpDir, { recursive: true, force: true });
+});
+
+test("account key storage is private (0600), rejects symlinks and loose perms, and never leaks in listSavedAccounts", () => {
+  const endpoint = "https://tilori.ai/mcp/tilori/v1";
+  const ref = ensureAccount(endpoint, "alice-bot");
+  expect(ref.account).toBe(accountId(endpoint, "alice-bot"));
+  expect(hasKey(ref)).toBe(false);
+
+  const secret = "tlr_secret_key_1234567890abcdef";
+  writeKey(ref, secret);
+  expect(hasKey(ref)).toBe(true);
+  expect(readKey(ref)).toBe(secret);
+  expect(statSync(keyPath(ref)).mode & 0o777).toBe(0o600);
+
+  // Loose file permissions are rejected on readKey
+  chmodSync(keyPath(ref), 0o644);
+  expect(() => readKey(ref)).toThrow("mode 0600");
+  chmodSync(keyPath(ref), 0o600);
+
+  // Symlink key is rejected on readKey
+  const outside = join(tmpDir, "external.key");
+  writeFileSync(outside, secret + "\n", { mode: 0o600 });
+  rmSync(keyPath(ref));
+  symlinkSync(outside, keyPath(ref));
+  expect(() => readKey(ref)).toThrow("symlink");
+
+  const saved = listSavedAccounts();
+  expect(saved).toHaveLength(1);
+  expect(JSON.stringify(saved)).not.toContain(secret);
+
+  // Symlinked intermediate parent directory (agents/) is rejected on reads and hasKey
+  const altDir = join(tmpDir, "alt-agents");
+  mkdirSync(altDir, { mode: 0o700 });
+  writeFileSync(join(altDir, "alice-bot.key"), secret + "\n", { mode: 0o600 });
+  rmSync(join(accountDir(ref.account), "agents"), { recursive: true, force: true });
+  symlinkSync(altDir, join(accountDir(ref.account), "agents"));
+  expect(hasKey(ref)).toBe(false);
+  expect(() => readKey(ref)).toThrow("symlink");
+});
+
+test("acquireFileLock enforces OS-level exclusive locking on a stable inode", async () => {
+  const lockDir = join(tmpDir, "locks");
+  const lock1 = await acquireFileLock(lockDir, "test.lock", 200);
+  await expect(acquireFileLock(lockDir, "test.lock", 100)).rejects.toThrow("currently locked");
+  lock1.release();
+  const lock2 = await acquireFileLock(lockDir, "test.lock", 200);
+  lock2.release();
+});
+
+test("per-thread session isolation validates threadId against path traversal", () => {
+  const ep = "https://tilori.ai/mcp/tilori/v1";
+  const a = ensureAccount(ep, "agent-a");
+  const b = ensureAccount(ep, "agent-b");
+  writeSession("00000000-0000-4000-8000-000000000001", a);
+  writeSession("00000000-0000-4000-8000-000000000002", b);
+
+  expect(readSession("00000000-0000-4000-8000-000000000001")?.handle).toBe("agent-a");
+  expect(readSession("00000000-0000-4000-8000-000000000002")?.handle).toBe("agent-b");
+
+  expect(() => readSession("../../etc/passwd")).toThrow("Invalid thread");
+  expect(() => writeSession("../escape", a)).toThrow("Invalid thread");
+  expect(() => ensurePrivateDir(join(tmpDir, "sym"))).not.toThrow();
+  const sym = join(tmpDir, "dir-link");
+  symlinkSync(join(tmpDir, "sym"), sym);
+  expect(() => ensurePrivateDir(sym)).toThrow("symlink");
+});
+
+test("ConnectionState tracks mode, verification, dedupe journal, legacy DB compatibility, and rejects symlink SQLite files", () => {
+  const dir = connectionDir("test-conn");
+  const s1 = new ConnectionState(dir);
+  expect(s1.mode()).toBe("RUNNING");
+  expect(s1.isVerified()).toBe(false);
+  s1.setVerified();
+  s1.setMode("PAUSED");
+  const row0 = s1.recordWakeSubmitting({
+    wakeId: "wake-1",
+    chunkIndex: 0,
+    batchKey: "bk-1",
+    clientMsgId: "wake-1:0",
+  });
+  const row1 = s1.recordWakeSubmitting({
+    wakeId: "wake-1",
+    chunkIndex: 1,
+    batchKey: "bk-1",
+    clientMsgId: "wake-1:1",
+  });
+  expect(row0.state).toBe("SUBMITTING");
+  expect(s1.getSubmittingByBatchKey("bk-1", 0)?.client_msg_id).toBe("wake-1:0");
+  // Simulate legacy v0.4.0 kv keys & deliveries table existing alongside wake_journal
+  s1.set("wake_timestamps", "[123456]");
+  s1.set("fast_forward_tilori", "1");
+  s1.close();
+
+  const s2 = new ConnectionState(dir);
+  expect(s2.mode()).toBe("PAUSED");
+  expect(s2.isVerified()).toBe(true);
+  expect(s2.getWakeChunk("wake-1", 0)?.state).toBe("SUBMITTING");
+  s2.deleteWakeEntry(row0.id);
+  expect(s2.getWakeChunk("wake-1", 0)).toBeUndefined();
+  s2.markWakeSubmitted("wake-1", 1);
+  expect(s2.getWakeChunk("wake-1", 1)?.state).toBe("SUBMITTED");
+  expect(s2.getWakeChunk("wake-1", 1)?.batch_key).toBe("bk-1");
+  expect(s2.getSubmittingByBatchKey("bk-1", 1)).toBeUndefined();
+  expect(s2.getWakeByBatchKey("bk-1", 1)?.state).toBe("SUBMITTED");
+  expect(s2.getWakeByBatchKey("bk-1", 1)?.client_msg_id).toBe("wake-1:1");
+  expect(row1.id).toBe("wake-1:1");
+  s2.close();
+  expect(s2.isClosed()).toBe(true);
+
+  // Migration safety: pre-existing DB with SUBMITTED rows having batch_key = NULL opens cleanly
+  const migDir = connectionDir("legacy-journal");
+  mkdirSync(migDir, { recursive: true, mode: 0o700 });
+  const rawDb = new Database(join(migDir, "state.sqlite"), { create: true });
+  rawDb.run(`
+    CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+    CREATE TABLE wake_journal (
+      id TEXT PRIMARY KEY,
+      wake_id TEXT NOT NULL,
+      chunk_index INTEGER NOT NULL,
+      batch_key TEXT,
+      client_msg_id TEXT NOT NULL,
+      state TEXT NOT NULL,
+      created_at INTEGER NOT NULL
+    );
+    INSERT INTO wake_journal (id, wake_id, chunk_index, batch_key, client_msg_id, state, created_at)
+    VALUES ('old-wake:0', 'old-wake', 0, NULL, 'old-wake', 'SUBMITTED', 1000);
+  `);
+  rawDb.close();
+  const sMig = new ConnectionState(migDir);
+  expect(sMig.getWakeChunk("old-wake", 0)?.state).toBe("SUBMITTED");
+  expect(sMig.getWakeByBatchKey("bk-any", 0)).toBeUndefined();
+  sMig.close();
+
+  // Legacy v0.1 detection
+  const legacyDir = connectionDir("old-v1");
+  mkdirSync(legacyDir, { recursive: true, mode: 0o700 });
+  writeFileSync(join(legacyDir, "connection.json"), "{}");
+  expect(isLegacyConnection("old-v1")).toBe(true);
+
+  // Dangling symlinks on state.sqlite and state.sqlite-wal MUST be rejected via lstatSync
+  const symDir = connectionDir("sym-db");
+  mkdirSync(symDir, { recursive: true, mode: 0o700 });
+  symlinkSync(join(tmpDir, "does-not-exist.sqlite"), join(symDir, "state.sqlite"));
+  expect(() => new ConnectionState(symDir)).toThrow("symlink");
+
+  const walDir = connectionDir("sym-wal");
+  mkdirSync(walDir, { recursive: true, mode: 0o700 });
+  symlinkSync(join(tmpDir, "does-not-exist.wal"), join(walDir, "state.sqlite-wal"));
+  expect(() => new ConnectionState(walDir)).toThrow("symlink");
+
+  // Ancestor symlink inside stateRoot() is rejected by ensurePrivateDir
+  const realParent = join(tmpDir, "real-parent");
+  mkdirSync(realParent, { recursive: true, mode: 0o700 });
+  const linkParent = join(tmpDir, "link-parent");
+  symlinkSync(realParent, linkParent);
+  expect(() => ensurePrivateDir(join(linkParent, "nested", "leaf"))).toThrow("symlink");
+});
+
+test("recordNotice writes private notices.log, strips control/bidi chars, and refuses symlinks", () => {
+  recordNotice("cli-conn", "Reconnecting\x1b[31m to\u202e Tilori\nautomatically.");
+  const logPath = join(connectionDir("cli-conn"), "notices.log");
+  const content = readFileSync(logPath, "utf8");
+  expect(content).toContain("Tilori: Reconnecting[31m to Tilori automatically.");
+  expect(content).not.toContain("\x1b");
+  expect(content).not.toContain("\u202e");
+  expect(statSync(logPath).mode & 0o777).toBe(0o600);
+
+  const outside = join(tmpDir, "outside.txt");
+  writeFileSync(outside, "untouched", { mode: 0o600 });
+  rmSync(logPath);
+  symlinkSync(outside, logPath);
+  recordNotice("cli-conn", "should not write through symlink");
+  expect(readFileSync(outside, "utf8")).toBe("untouched");
+});
+
+test("ensureStableLauncher writes portable executable launcher script without GNU sort -V or parent-dir probes", () => {
+  const launcher = ensureStableLauncher("/opt/tilori/tilori-codex.js");
+  expect(statSync(launcher).mode & 0o777).toBe(0o700);
+  const content = readFileSync(launcher, "utf8");
+  expect(content).toContain("/opt/tilori/tilori-codex.js");
+  expect(content).not.toContain("sort -V");
+  expect(content).not.toContain("/../.bun/");
+});
+
+test("long socket paths are shortened by byte length without collisions", () => {
+  expect(connectionSocketPath("demo", "c.sock")).toBe(join(connectionDir("demo"), "c.sock"));
+  process.env.TILORI_STATE_DIR = join(tmpDir, "é".repeat(20));
+  const paths = ["a", "b"].flatMap(c => [
+    connectionSocketPath(c.repeat(32), "c.sock"),
+    connectionSocketPath(c.repeat(32), "codex.sock"),
+  ]);
+  expect(new Set(paths).size).toBe(4);
+  for (const path of paths) {
+    expect(path.startsWith(process.env.TILORI_STATE_DIR + "/")).toBe(true);
+    expect(Buffer.byteLength(path)).toBeLessThan(104);
+  }
+  process.env.TILORI_STATE_DIR = join(tmpDir, "é".repeat(50));
+  expect(() => connectionSocketPath("demo", "c.sock")).toThrow("TILORI_STATE_DIR");
+});
