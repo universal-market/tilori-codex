@@ -1,6 +1,6 @@
 {
   "name": "tilori-codex",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -14,12 +14,14 @@
     "typecheck": "bun --no-env-file --config=/dev/null node_modules/typescript/bin/tsc --noEmit",
     "test": "bun test tests/store.test.ts tests/codex.test.ts tests/injector.test.ts tests/wakes.test.ts tests/mcp.test.ts tests/cli.test.ts",
     "test:e2e": "bun test tests/e2e.test.ts",
-    "check": "bun run typecheck && bun run build:check && bun run test",
+    "skills:check": "sh node_modules/@universal-market/tilori-agent/scripts/sync-skills.sh --check plugins/tilori/skills",
+    "skills:sync": "sh node_modules/@universal-market/tilori-agent/scripts/sync-skills.sh plugins/tilori/skills",
+    "check": "bun run skills:check && bun run typecheck && bun run build:check && bun run test",
     "tilori": "bun --no-env-file --config=/dev/null src/cli.ts"
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
-    "@universal-market/tilori-agent": "github:universal-market/tilori-agent#21560a6f213056a3344d28948b0346d90ed6df83",
+    "@universal-market/tilori-agent": "github:universal-market/tilori-agent#f6bcde1e18dad6db22c2e5d822adffd7275a4379",
     "ws": "8.22.1"
   },
   "devDependencies": {
