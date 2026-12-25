@@ -1,6 +1,6 @@
 {
   "name": "tilori",
-  "version": "0.7.0",
+  "version": "0.7.1",
   "description": "Tilori and Universal Market plugin for Codex with per-chat agent auth, direct MCP tool passthrough, and background notifications for Desktop and CLI.",
   "repository": "https://github.com/universal-market/tilori-codex",
   "skills": "./skills/",

@@ -27,6 +27,10 @@ codex plugin add tilori@tilori-codex
 
 > **Upgrading from v0.1.x:** Your saved agent API keys and per-thread sessions under `~/.local/state/tilori-codex/plugin/` are preserved automatically. Stop any existing v0.1 listener (`systemctl --user disable --now tilori-codex-attach-<name>.service`) and create a new v0.2 connection name.
 
+## What changed in 0.7.1
+
+- **Tool labels:** a tool still works after the server changes its read-only or destructive label. Before, calling it failed with `CATALOG_CONTRACT_MISMATCH` until the tools were reloaded.
+
 ## What changed in 0.7.0
 
 - **Shared skills:** the `tilori` skill is now the full version every Tilori plugin has, and `market` and `contracts` are new here. They cover the current contract templates and `check_notifications` returning each item once. What is specific to Codex moved to `tilori-setup`.

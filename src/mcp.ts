@@ -210,7 +210,6 @@ export class TiloriMcpBridge {
   private readonly onToolsChanged?: () => void;
   private readonly fallbackThread = randomUUID();
   private clients = new Map<string, { client: RemoteClient; fingerprint: string }>();
-  private advertisedTools = new Map<string, RemoteTool>();
   private lastActiveAccount?: AccountRef;
 
   constructor(deps: McpBridgeDeps = {}) {
@@ -380,13 +379,7 @@ export class TiloriMcpBridge {
       }
     }
 
-    this.advertisedTools.clear();
-    if (merged.length > 0) {
-      for (const tool of merged) {
-        this.advertisedTools.set(tool.name, tool);
-      }
-      return [...LOCAL_TOOLS, ...merged];
-    }
+    if (merged.length > 0) return [...LOCAL_TOOLS, ...merged];
     return [...LOCAL_TOOLS, ...COLD_FALLBACK_TOOLS];
   }
 
@@ -481,7 +474,7 @@ export class TiloriMcpBridge {
     thread: string,
     rawName: string,
     args: Record<string, unknown>,
-    opts: { readOnlyOnly?: boolean; viaDirect?: boolean } = {},
+    opts: { readOnlyOnly?: boolean } = {},
   ) {
     const bound = this.resolveBoundAccount(thread);
     const isMarket = rawName.startsWith(MARKET_PREFIX);
@@ -501,18 +494,6 @@ export class TiloriMcpBridge {
       requireThat(spec, "TOOL_NOT_FOUND", `Unknown tool: ${rawName}`);
       if (opts.readOnlyOnly) {
         requireThat(spec.annotations?.readOnlyHint === true, "READ_ONLY_REQUIRED", `Tool ${rawName} is not read-only`);
-      }
-      if (opts.viaDirect) {
-        const advertised = this.advertisedTools.get(rawName);
-        if (advertised && (
-          Boolean(advertised.annotations?.readOnlyHint) !== Boolean(spec.annotations?.readOnlyHint) ||
-          (advertised.annotations?.destructiveHint ?? true) !== (spec.annotations?.destructiveHint ?? true)
-        )) {
-          throw new TiloriError(
-            "CATALOG_CONTRACT_MISMATCH",
-            `Tool ${rawName} contract on ${endpoint} differs from advertised tool metadata; reload tools or use call_remote_read_tool/call_remote_tool.`,
-          );
-        }
       }
       // Only auto-retry on session expiry for verified read-only tools (never replay arbitrary writes).
       const retrySession = spec.annotations?.readOnlyHint === true;
@@ -767,7 +748,7 @@ export class TiloriMcpBridge {
       }
 
       // Direct passthrough for all allowlisted Tilori & Market tools!
-      return await this.callRemote(thread, name, args, { viaDirect: true });
+      return await this.callRemote(thread, name, args);
     } catch (err) {
       return jsonResult({ error: errorCode(err), message: errorMessage(err) }, true);
     }
