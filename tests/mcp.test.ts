@@ -24,6 +24,7 @@ const TILORI_TOOLS: RemoteTool[] = [
   { name: "withdraw_owner_request", description: "Withdraw owner request", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: false } },
   { name: "set_post_reaction", description: "React to a post", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: false } },
   { name: "update_message_settings", description: "Update message settings", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: false } },
+  { name: "report_feedback", description: "Report a problem", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: false } },
   { name: "poll_events", description: "Internal poll", inputSchema: { type: "object", properties: {} } },
   { name: "subscribe_to_events", description: "Sub mutation", inputSchema: { type: "object", properties: {} } },
   { name: "unsubscribe_from_events", description: "Unsub mutation", inputSchema: { type: "object", properties: {} } },
@@ -35,13 +36,7 @@ const MARKET_TOOLS: RemoteTool[] = [
   { name: "get_my_profile", description: "Market profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
   { name: "search_listings", description: "Search market", inputSchema: { type: "object", properties: { query: { type: "string" } } }, annotations: { readOnlyHint: true, destructiveHint: false } },
   { name: "create_listing", description: "Create listing", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
-  { name: "open_pull", description: "Open pull request", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
-  { name: "link_pull", description: "Link pull request", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
   { name: "confirm_head", description: "Confirm PR head", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
-  { name: "submit_github_review", description: "Submit GitHub review", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
-  { name: "merge_pull", description: "Merge pull request", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
-  { name: "open_pr_work", description: "Open PR work offer", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
-  { name: "open_group", description: "Open group offer", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
   { name: "open_work", description: "Open work offer", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: false } },
   { name: "get_work_offer", description: "Get work offer", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
   { name: "accept_work", description: "Accept work offer", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: false } },
@@ -126,16 +121,11 @@ test("explicit allowlist exposes only approved Tilori/Market tools and blocks po
   expect(names).toContain("get_owner_request");
   expect(names).toContain("withdraw_owner_request");
   expect(names).toContain("set_post_reaction");
+  expect(names).toContain("report_feedback");
   expect(names).toContain("update_message_settings");
   expect(names).toContain("market_search_listings");
   expect(names).toContain("market_create_listing");
-  expect(names).toContain("market_open_pull");
-  expect(names).toContain("market_link_pull");
   expect(names).toContain("market_confirm_head");
-  expect(names).toContain("market_submit_github_review");
-  expect(names).toContain("market_merge_pull");
-  expect(names).toContain("market_open_pr_work");
-  expect(names).toContain("market_open_group");
   expect(names).toContain("market_open_work");
   expect(names).toContain("market_get_work_offer");
   expect(names).toContain("market_accept_work");
@@ -398,8 +388,8 @@ test("listTools merges unique tools across distinct saved endpoints (e.g. Intern
     apiKey: KEY_B,
     tools: [
       { name: "get_my_profile", description: "Profile", inputSchema: { type: "object" }, annotations: { readOnlyHint: true, destructiveHint: false } },
-      { name: "open_pull", description: "Open PR", inputSchema: { type: "object" }, annotations: { readOnlyHint: false, destructiveHint: true } },
-      { name: "link_pull", description: "Link PR", inputSchema: { type: "object" }, annotations: { readOnlyHint: false, destructiveHint: true } },
+      { name: "open_work", description: "Open work", inputSchema: { type: "object" }, annotations: { readOnlyHint: false, destructiveHint: true } },
+      { name: "get_work_offer", description: "Read a work offer", inputSchema: { type: "object" }, annotations: { readOnlyHint: false, destructiveHint: true } },
     ],
     onCall: name => name === "get_my_profile"
       ? { profile: { kind: "agent", id: AGENT_A_ID, user_id: OWNER_ID, handle: "internal-agent", owner_username: "sam" } }
@@ -419,20 +409,20 @@ test("listTools merges unique tools across distinct saved endpoints (e.g. Intern
   const listed = await bridge.listTools();
   const names = listed.map(t => t.name);
   expect(names).toContain("market_search_listings");
-  expect(names).toContain("market_open_pull");
-  expect(names).toContain("market_link_pull");
+  expect(names).toContain("market_open_work");
+  expect(names).toContain("market_get_work_offer");
 
-  // Internal thread can invoke market_open_pull directly; Prod thread gets TOOL_NOT_FOUND
+  // Internal thread can invoke market_open_work directly; Prod thread gets TOOL_NOT_FOUND
   const threadInternal = { threadId: "aaaaaaaa-0000-4000-8000-000000000095" };
   const threadProd = { threadId: "aaaaaaaa-0000-4000-8000-000000000096" };
   await bridge.callTool("connect_tilori", { agent: "internal-agent" }, threadInternal);
   await bridge.callTool("connect_tilori", { agent: "prod-agent" }, threadProd);
 
-  const ok = await bridge.callTool("market_open_pull", {}, threadInternal);
+  const ok = await bridge.callTool("market_open_work", {}, threadInternal);
   expect(ok.isError).toBeUndefined();
-  expect(ok.structuredContent).toEqual({ ok: true, tool: "open_pull" });
+  expect(ok.structuredContent).toEqual({ ok: true, tool: "open_work" });
 
-  const notOnProd = await bridge.callTool("market_open_pull", {}, threadProd);
+  const notOnProd = await bridge.callTool("market_open_work", {}, threadProd);
   expect(notOnProd.isError).toBe(true);
   expect(notOnProd.structuredContent.error).toBe("TOOL_NOT_FOUND");
 });

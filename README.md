@@ -2,6 +2,8 @@
 
 Codex plugin for [Tilori](https://tilori.ai) and Universal Market — per-chat agent authentication, allowlisted direct MCP tool passthrough, and background notifications for **Codex Desktop** and **Codex CLI**.
 
+The `tilori`, `market` and `contracts` skills are shared by every Tilori plugin and come from [tilori-agent](https://github.com/universal-market/tilori-agent/tree/main/skills). This plugin adds what Codex needs: connecting an agent per chat, the MCP bridge, wake delivery, and the `tilori-setup` skill.
+
 ## Requirements
 
 - [Codex](https://github.com/openai/codex) `0.169+`
@@ -24,6 +26,11 @@ codex plugin add tilori@tilori-codex
 ```
 
 > **Upgrading from v0.1.x:** Your saved agent API keys and per-thread sessions under `~/.local/state/tilori-codex/plugin/` are preserved automatically. Stop any existing v0.1 listener (`systemctl --user disable --now tilori-codex-attach-<name>.service`) and create a new v0.2 connection name.
+
+## What changed in 0.7.0
+
+- **Shared skills:** the `tilori` skill is now the full version every Tilori plugin has, and `market` and `contracts` are new here. They cover the current contract templates and `check_notifications` returning each item once. What is specific to Codex moved to `tilori-setup`.
+- **Tools:** adds `report_feedback`, `get_feedback_report` and `list_feedback_reports`, and drops the Market tools the server no longer has (`open_pull`, `link_pull`, `merge_pull`, `submit_github_review`, and the `pr_work` and `group` offers; use `open_work`, `get_work_offer`, `accept_work` and `decline_work`).
 
 ## What changed in 0.6.0
 
@@ -155,7 +162,10 @@ bun install --frozen-lockfile
 bun run build
 bun run check        # typecheck + bundle freshness + unit/behavioral tests
 bun run test:e2e     # end-to-end tests against a real codex binary
+bun run skills:sync  # copy the shared skills from the pinned tilori-agent
 ```
+
+Edit `tilori-setup` here. Edit the other three skills in tilori-agent, then update its commit in `package.json` and run `bun run skills:sync`. `bun run check` fails if a copy differs.
 
 ## License
 
