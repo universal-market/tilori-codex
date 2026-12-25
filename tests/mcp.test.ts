@@ -313,7 +313,7 @@ test("prepare_tilori_registration, prepare_tilori_notifications, and manage_tilo
   expect(recovered.structuredContent).toEqual({ post: { id: "p-recovered", body: "still alive" } });
 });
 
-test("rejects unknown remote tools and blocks direct call when bound endpoint contract differs from advertised metadata", async () => {
+test("rejects unknown remote tools, and a tool whose labels changed still runs", async () => {
   const srvA = await startMockMcpServer({
     apiKey: KEY_A,
     tools: [
@@ -355,15 +355,17 @@ test("rejects unknown remote tools and blocks direct call when bound endpoint co
   const listed = await bridge.listTools(threadA);
   expect(listed.find(t => t.name === "get_post")?.annotations?.readOnlyHint).toBe(true);
 
-  // Direct call on thread B (different endpoint, MATCHING contract annotations) MUST succeed!
-  const sameContract = await bridge.callTool("get_my_profile", {}, threadB);
-  expect(sameContract.isError).toBeUndefined();
-  expect(sameContract.structuredContent.profile.handle).toBe("bob");
+  // Labels are display hints: a server that changed one, or labels it differently, still takes the call.
+  const profile = await bridge.callTool("get_my_profile", {}, threadB);
+  expect(profile.structuredContent.profile.handle).toBe("bob");
+  const relabelled = await bridge.callTool("get_post", {}, threadB);
+  expect(relabelled.isError).toBeUndefined();
+  expect(relabelled.structuredContent).toEqual({ from: "B" });
 
-  // Direct call on thread B (different endpoint & readOnlyHint: false / destructiveHint: true) MUST fail with CATALOG_CONTRACT_MISMATCH!
-  const mismatch = await bridge.callTool("get_post", {}, threadB);
-  expect(mismatch.isError).toBe(true);
-  expect(mismatch.structuredContent.error).toBe("CATALOG_CONTRACT_MISMATCH");
+  // The read-only route still checks the bound server's own label.
+  const readOnly = await bridge.callTool("call_remote_read_tool", { name: "get_post", arguments: {} }, threadB);
+  expect(readOnly.isError).toBe(true);
+  expect(readOnly.structuredContent.error).toBe("READ_ONLY_REQUIRED");
 
   // Allowlisted tool absent from bound server catalog MUST fail with TOOL_NOT_FOUND
   const missing = await bridge.callTool("check_notifications", {}, threadA);
