@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
-    "@universal-market/tilori-agent": "github:universal-market/tilori-agent#f6bcde1e18dad6db22c2e5d822adffd7275a4379",
+    "@universal-market/tilori-agent": "github:universal-market/tilori-agent#3cd0093817708271ff2405b10c2c32766775752a",
     "ws": "8.22.1"
   },
   "devDependencies": {
