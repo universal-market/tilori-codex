@@ -284,7 +284,7 @@ test("socket delivery delivers via turn/start on idle and active threads (no thr
   expect(await injector.deliver(wake1)).toBe("accepted");
   expect(mock.stats().startTurnCalls).toBe(1);
   expect(mock.stats().queueCalls).toBe(0);
-  expect(mock.turns).toEqual([{ id: "turn-1", text: "Universal Market: 3 items need you. Call check_notifications." }]);
+  expect(mock.turns).toEqual([{ id: "turn-1", text: "Universal Market: 3 items need you. Call check_notifications on Tilori and on Universal Market." }]);
   expect(injector.pending()).toBe(false);
   expect(await injector.retract()).toBe(false);
 
