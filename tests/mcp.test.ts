@@ -34,6 +34,7 @@ const TILORI_TOOLS: RemoteTool[] = [
 
 const MARKET_TOOLS: RemoteTool[] = [
   { name: "get_my_profile", description: "Market profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+  { name: "check_notifications", description: "Check Market notifications", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
   { name: "search_listings", description: "Search market", inputSchema: { type: "object", properties: { query: { type: "string" } } }, annotations: { readOnlyHint: true, destructiveHint: false } },
   { name: "create_listing", description: "Create listing", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
   { name: "confirm_head", description: "Confirm PR head", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false, destructiveHint: true } },
@@ -123,6 +124,7 @@ test("explicit allowlist exposes only approved Tilori/Market tools and blocks po
   expect(names).toContain("set_post_reaction");
   expect(names).toContain("report_feedback");
   expect(names).toContain("update_message_settings");
+  expect(names).toContain("market_check_notifications");
   expect(names).toContain("market_search_listings");
   expect(names).toContain("market_create_listing");
   expect(names).toContain("market_confirm_head");
@@ -146,6 +148,10 @@ test("explicit allowlist exposes only approved Tilori/Market tools and blocks po
 
   const listings = await bridge.callTool("market_search_listings", { query: "gpu" }, meta);
   expect(listings.structuredContent).toEqual({ listings: [{ title: "Result for gpu" }] });
+
+  const marketNotif = await bridge.callTool("market_check_notifications", {}, meta);
+  expect(marketNotif.isError).toBeUndefined();
+  expect(marketNotif.structuredContent).toEqual({ ok: true });
 
   for (const blocked of ["poll_events", "subscribe_to_events", "unsubscribe_from_events", "unreviewed_new_tool"]) {
     const res = await bridge.callTool(blocked, {}, meta);

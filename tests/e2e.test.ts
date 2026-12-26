@@ -256,7 +256,7 @@ test("real Codex app-server loads built tilori-mcp bundle with direct passthroug
   // Mark verified (no real LLM provider in CI) and exercise live notification delivery via runWakes!
   runner.state.setVerified();
   const wake1 = { type: "wake" as const, seq: 1, action_required: 1, new: 1, informational: 0 };
-  const wake1Text = "Universal Market: 1 item needs you. Call check_notifications.";
+  const wake1Text = "Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.";
 
   const wakeAc = new AbortController();
   const wakeTask = runner.run(wakeAc.signal);

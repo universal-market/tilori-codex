@@ -180,7 +180,7 @@ test("router + CodexInjector delivers fixed wakeText via turn/start, holds durin
   await waitUntil(() => codex.turns.length === 1);
   expect(codex.turns).toHaveLength(1);
   expect(codex.queued).toHaveLength(0);
-  expect(codex.turns[0].text).toBe("Universal Market: 1 item needs you. Call check_notifications.");
+  expect(codex.turns[0].text).toBe("Universal Market: 1 item needs you. Call check_notifications on Tilori and on Universal Market.");
   expect(runner.injector.pending()).toBe(false);
 
   // 2) While waiting on user approval, wake 2 is held by the router and delivered once resolved
@@ -192,7 +192,7 @@ test("router + CodexInjector delivers fixed wakeText via turn/start, holds durin
   codex.setWaiting(false);
   await waitUntil(() => codex.turns.length === 2);
   expect(codex.turns).toHaveLength(2);
-  expect(codex.turns[1].text).toBe("Universal Market: 2 items need you. Call check_notifications.");
+  expect(codex.turns[1].text).toBe("Universal Market: 2 items need you. Call check_notifications on Tilori and on Universal Market.");
   expect(runner.status().holdReason).toBeNull();
 
   ac.abort();

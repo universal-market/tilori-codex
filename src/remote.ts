@@ -64,6 +64,7 @@ export const ALLOWED_MARKET_TOOLS = new Set([
   "abandon_transaction",
   "accept_contract",
   "accept_work",
+  "check_notifications",
   "complete_attachment_upload",
   "complete_task",
   "confirm_head",
