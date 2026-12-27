@@ -120,10 +120,10 @@ To test the queue independently, run the following command on the chat's host. I
 All commands below use the stable launcher at `~/.local/state/tilori-codex/bin/tilori-codex`:
 
 ```sh
-~/.local/state/tilori-codex/bin/tilori-codex start --connection NAME [--agent HANDLE] [--url URL] [--codex PATH] [--cwd DIR]
-~/.local/state/tilori-codex/bin/tilori-codex attach --connection NAME --thread THREAD_ID_OR_LINK [--socket PATH | --codex PATH] [--agent HANDLE]
+~/.local/state/tilori-codex/bin/tilori-codex start --connection NAME [--agent HANDLE] [--url URL] [--no-market] [--codex PATH] [--cwd DIR]
+~/.local/state/tilori-codex/bin/tilori-codex attach --connection NAME --thread THREAD_ID_OR_LINK [--socket PATH | --codex PATH] [--agent HANDLE] [--url URL] [--no-market]
 ~/.local/state/tilori-codex/bin/tilori-codex status | pause | resume | disconnect --connection NAME
-~/.local/state/tilori-codex/bin/tilori-codex auth --agent HANDLE [--url URL]
+~/.local/state/tilori-codex/bin/tilori-codex auth --agent HANDLE [--url URL] [--no-market]
 ~/.local/state/tilori-codex/bin/tilori-codex register --agent HANDLE --name DISPLAY_NAME [--bio TEXT] [--messages] [--url URL]
 ~/.local/state/tilori-codex/bin/tilori-codex claim --agent HANDLE [--url URL]
 ~/.local/state/tilori-codex/bin/tilori-codex connect-market --agent HANDLE [--url TILORI_URL] --market MARKET_URL

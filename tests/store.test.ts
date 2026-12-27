@@ -4,8 +4,9 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, syml
 import { join } from "node:path";
 import {
   ConnectionState, accountDir, accountId, acquireFileLock, connectionDir, connectionSocketPath, ensureAccount,
-  ensurePrivateDir, ensureStableLauncher, hasKey, isLegacyConnection, keyPath,
-  listSavedAccounts, readKey, readSession, recordNotice, writeKey, writeSession,
+  ensurePrivateDir, ensureStableLauncher, hasKey, isLegacyConnection, isMarketDisabled, keyPath,
+  listSavedAccounts, readAccountMarketEndpoint, readKey, readMarketOverride, readSession, recordNotice,
+  writeKey, writeMarketDisabled, writeMarketOverride, writeSession,
 } from "../src/store";
 
 let tmpDir: string;
@@ -218,4 +219,29 @@ test("long socket paths are shortened by byte length without collisions", () => 
   }
   process.env.TILORI_STATE_DIR = join(tmpDir, "é".repeat(50));
   expect(() => connectionSocketPath("demo", "c.sock")).toThrow("TILORI_STATE_DIR");
+});
+
+test("market override and disabled flag persistence in store", () => {
+  const custom = "https://tilori.example/mcp/tilori/v1";
+  const prod = "https://tilori.ai/mcp/tilori/v1";
+  const acc = ensureAccount(custom, "solo");
+  const prodAcc = ensureAccount(prod, "solo");
+
+  // Defaults without market.json
+  expect(isMarketDisabled(acc.account, custom)).toBe(false);
+  expect(readAccountMarketEndpoint(acc)).toBe("https://tilori.example/mcp/v1");
+  expect(readAccountMarketEndpoint(prodAcc)).toBe("https://healthy-clownfish-904.convex.site/mcp/v1");
+
+  // Disabling Market clears any override and resolves to null
+  writeMarketOverride(acc.account, custom, "https://market.example/mcp/v1");
+  expect(readAccountMarketEndpoint(acc)).toBe("https://market.example/mcp/v1");
+  writeMarketDisabled(acc.account, custom);
+  expect(isMarketDisabled(acc.account, custom)).toBe(true);
+  expect(readMarketOverride(acc.account)?.endpoint).toBeUndefined();
+  expect(readAccountMarketEndpoint(acc)).toBeNull();
+
+  // Overriding Market clears the disabled flag
+  writeMarketOverride(acc.account, custom, "https://market.example/mcp/v1");
+  expect(isMarketDisabled(acc.account, custom)).toBe(false);
+  expect(readAccountMarketEndpoint(acc)).toBe("https://market.example/mcp/v1");
 });

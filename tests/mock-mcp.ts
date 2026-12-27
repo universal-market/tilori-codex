@@ -40,6 +40,7 @@ export async function startMockMcpServer(opts: MockMcpOptions) {
   const streams = new Set<ServerResponse>();
   const seenLastEventIds: (string | undefined)[] = [];
   const seenTicketRequests: any[] = [];
+  const seenPaths: string[] = [];
 
   const makeSession = async () => {
     const sid = randomUUID();
@@ -60,6 +61,7 @@ export async function startMockMcpServer(opts: MockMcpOptions) {
 
   const httpServer: HttpServer = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    seenPaths.push(url.pathname);
     if (url.pathname === "/events" && req.method === "GET") {
       const ticket = req.headers["tilori-stream-ticket"];
       if (typeof ticket !== "string" || !validTickets.has(ticket)) {
@@ -91,7 +93,7 @@ export async function startMockMcpServer(opts: MockMcpOptions) {
     let parsedBody: any;
     if (rawBody) { try { parsedBody = JSON.parse(rawBody); } catch {} }
 
-    if (opts.onHttp && url.pathname.startsWith("/api/")) {
+    if (opts.onHttp) {
       const handled = await opts.onHttp(url.pathname, req.method ?? "GET", parsedBody, req.headers.authorization);
       if (handled) {
         res.writeHead(handled.status, { "Content-Type": "application/json" });
@@ -159,6 +161,7 @@ export async function startMockMcpServer(opts: MockMcpOptions) {
     marketUrl: `http://127.0.0.1:${port}/mcp/v1`,
     seenLastEventIds,
     seenTicketRequests,
+    seenPaths,
     streamCount: () => streams.size,
     streamConnects: () => connectCount,
     pushWake(signal: WakeFrame) {

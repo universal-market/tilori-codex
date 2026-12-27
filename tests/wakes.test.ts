@@ -3,8 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type Server as HttpServer, type ServerResponse } from "node:http";
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
+import { runCli } from "../src/cli";
 import { controlConnection, sendControl, WakesRunner } from "../src/wakes";
-import { type ConnectionConfig, ensureAccount, writeConnection, writeKey, writeNotificationOwner } from "../src/store";
+import { type ConnectionConfig, ensureAccount, isMarketDisabled, writeConnection, writeKey, writeMarketDisabled, writeNotificationOwner } from "../src/store";
 import { startMockMcpServer, type WakeFrame } from "./mock-mcp";
 
 const API_KEY = "tlr_wakes_test_key_1234567890abcd";
@@ -445,3 +446,314 @@ test("status reports fixed-word holdReason and holdSince for waiting_for_user an
   expect(runner.status().holdReason).toBeNull();
   expect(runner.status().holdSince).toBeNull();
 });
+
+test("WakesRunner with --no-market never requests /mcp/v1 on stream-ticket or poll-only check_notifications; default agent hits both", async () => {
+  // 1) With --no-market saved: poll-only check_notifications hits /mcp/tilori/v1 and NEVER /mcp/v1
+  const calledToolsNoMarket: string[] = [];
+  const srvNoMarket = await startMockMcpServer({
+    apiKey: API_KEY,
+    tools: [],
+    onHttp: (path, method) => {
+      if (path === "/mcp/tilori/v1/stream-ticket" && method === "POST") {
+        return { status: 404, json: { code: "PUSH_GATEWAY_UNAVAILABLE" } };
+      }
+      return undefined;
+    },
+    onCall: name => {
+      calledToolsNoMarket.push(name);
+      if (name === "get_my_profile") {
+        return { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "alice" };
+      }
+      if (name === "check_notifications") {
+        return { items: [] };
+      }
+      return {};
+    },
+  });
+  cleanups.push(() => srvNoMarket.close());
+
+  const codex1 = await startMockCodexServer(srvNoMarket.tiloriUrl);
+  const acc1 = ensureAccount(srvNoMarket.tiloriUrl, "alice");
+  writeKey(acc1, API_KEY);
+  writeMarketDisabled(acc1.account, srvNoMarket.tiloriUrl);
+
+  const cfg1: ConnectionConfig = {
+    version: 2,
+    name: "no-market-poll",
+    mode: "cli",
+    agent: "alice",
+    endpoint: srvNoMarket.tiloriUrl,
+    account: acc1.account,
+    threadId: THREAD_ID,
+    cwd: "/work",
+    socket: codex1.sock,
+    mcpServer: "tilori",
+  };
+  writeConnection(cfg1);
+  writeNotificationOwner(acc1.account, cfg1.name);
+
+  const runner1 = new WakesRunner(cfg1, {
+    skipVerification: true,
+    skipControlServer: true,
+  });
+  expect(runner1.resolveCredentials().marketUrl).toBeNull();
+  expect(runner1.status().marketEndpoint).toBeNull();
+  expect(runner1.status().market).toBe("off");
+
+  const ac1 = new AbortController();
+  const task1 = runner1.run(ac1.signal);
+  const deadline1 = Date.now() + 6_000;
+  while (!calledToolsNoMarket.includes("check_notifications") && Date.now() < deadline1) {
+    await Bun.sleep(20);
+  }
+  await Bun.sleep(100);
+  ac1.abort();
+  await task1;
+
+  expect(calledToolsNoMarket.filter(t => t === "check_notifications")).toHaveLength(1);
+  expect(srvNoMarket.seenPaths).toContain("/mcp/tilori/v1/stream-ticket");
+  expect(srvNoMarket.seenPaths).toContain("/mcp/tilori/v1");
+  expect(srvNoMarket.seenPaths).not.toContain("/mcp/v1");
+
+  // 2) With --no-market on push stream: stream-ticket asks only for ["tilori"] lane and never hits /mcp/v1
+  const srvStreamNoMarket = await startMockWakeServer(API_KEY);
+  const codex2 = await startMockCodexServer(srvStreamNoMarket.tiloriUrl);
+  const acc2 = ensureAccount(srvStreamNoMarket.tiloriUrl, "alice");
+  writeKey(acc2, API_KEY);
+  writeMarketDisabled(acc2.account, srvStreamNoMarket.tiloriUrl);
+
+  const cfg2: ConnectionConfig = { ...cfg1, name: "no-market-stream", endpoint: srvStreamNoMarket.tiloriUrl, account: acc2.account, socket: codex2.sock };
+  writeConnection(cfg2);
+  writeNotificationOwner(acc2.account, cfg2.name);
+
+  const runner2 = new WakesRunner(cfg2, { skipVerification: true, skipControlServer: true });
+  const ac2 = new AbortController();
+  const task2 = runner2.run(ac2.signal);
+  const deadline2 = Date.now() + 6_000;
+  while (srvStreamNoMarket.streamCount() === 0 && Date.now() < deadline2) await Bun.sleep(20);
+  ac2.abort();
+  await task2;
+
+  expect(srvStreamNoMarket.seenTicketRequests.at(-1)).toEqual({ lanes: ["tilori"], frames: "wake" });
+  expect(srvStreamNoMarket.seenPaths).toContain("/mcp/tilori/v1");
+  expect(srvStreamNoMarket.seenPaths).not.toContain("/mcp/v1");
+
+  // 3) Regression: without --no-market, poll-only check_notifications calls BOTH /mcp/tilori/v1 and derived /mcp/v1
+  const calledToolsDefault: string[] = [];
+  const srvDefault = await startMockMcpServer({
+    apiKey: API_KEY,
+    tools: [],
+    onHttp: (path, method) => {
+      if (path === "/mcp/tilori/v1/stream-ticket" && method === "POST") {
+        return { status: 404, json: { code: "PUSH_GATEWAY_UNAVAILABLE" } };
+      }
+      return undefined;
+    },
+    onCall: name => {
+      calledToolsDefault.push(name);
+      if (name === "get_my_profile") {
+        return { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "alice" };
+      }
+      if (name === "check_notifications") {
+        return { items: [] };
+      }
+      return {};
+    },
+  });
+  cleanups.push(() => srvDefault.close());
+
+  const codex3 = await startMockCodexServer(srvDefault.tiloriUrl);
+  const acc3 = ensureAccount(srvDefault.tiloriUrl, "alice");
+  writeKey(acc3, API_KEY);
+
+  const cfg3: ConnectionConfig = { ...cfg1, name: "default-market-poll", endpoint: srvDefault.tiloriUrl, account: acc3.account, socket: codex3.sock };
+  writeConnection(cfg3);
+  writeNotificationOwner(acc3.account, cfg3.name);
+
+  const runner3 = new WakesRunner(cfg3, { skipVerification: true, skipControlServer: true });
+  expect(runner3.resolveCredentials().marketUrl?.toString()).toBe(srvDefault.marketUrl);
+  expect(runner3.status().marketEndpoint).toBe(srvDefault.marketUrl);
+  expect(runner3.status().market).toBeUndefined();
+
+  const ac3 = new AbortController();
+  const task3 = runner3.run(ac3.signal);
+  const deadline3 = Date.now() + 6_000;
+  while (calledToolsDefault.filter(t => t === "check_notifications").length < 2 && Date.now() < deadline3) {
+    await Bun.sleep(20);
+  }
+  ac3.abort();
+  await task3;
+
+  expect(calledToolsDefault.filter(t => t === "check_notifications")).toHaveLength(2);
+  expect(srvDefault.seenPaths).toContain("/mcp/tilori/v1");
+  expect(srvDefault.seenPaths).toContain("/mcp/v1");
+}, 15_000);
+
+test("running WakesRunner status keeps start-time Market setting when market.json changes and CLI prints restart note", async () => {
+  const captureStderr = async (fn: () => Promise<any>) => {
+    const chunks: string[] = [];
+    const origWrite = process.stderr.write.bind(process.stderr);
+    process.stderr.write = ((chunk: any, ...rest: any[]) => {
+      if (typeof chunk === "string") {
+        chunks.push(chunk);
+        return true;
+      }
+      return origWrite(chunk, ...rest);
+    }) as any;
+    try {
+      const result = await fn();
+      return { result, stderr: chunks.join("") };
+    } finally {
+      process.stderr.write = origWrite;
+    }
+  };
+
+  const promptDeps = {
+    isTty: () => true,
+    confirmNonProdHost: async () => true,
+    sttyRunner: () => ({ status: 0, stdout: "saved-tty" }),
+    readLine: async () => API_KEY,
+  };
+
+  const waitDirect = async (name: string, streamCheck: () => boolean) => {
+    const deadline = Date.now() + 6_000;
+    while (Date.now() < deadline) {
+      try {
+        const st = await sendControl(name, { command: "status" }, 500);
+        if (st.router === "direct" && streamCheck()) return;
+      } catch {}
+      await Bun.sleep(25);
+    }
+    throw new Error(`Timed out waiting for ${name} to attach direct stream`);
+  };
+
+  // 1) Start runner with Market ON, then run `auth --no-market` while running
+  const srv1 = await startMockWakeServer(API_KEY);
+  const codex1 = await startMockCodexServer(srv1.tiloriUrl);
+  const acc1 = ensureAccount(srv1.tiloriUrl, "alice");
+  writeKey(acc1, API_KEY);
+
+  const cfg1: ConnectionConfig = {
+    version: 2,
+    name: "live-market-on",
+    mode: "cli",
+    agent: "alice",
+    endpoint: srv1.tiloriUrl,
+    account: acc1.account,
+    threadId: THREAD_ID,
+    cwd: "/work",
+    socket: codex1.sock,
+    mcpServer: "tilori",
+  };
+  writeConnection(cfg1);
+  writeNotificationOwner(acc1.account, cfg1.name);
+
+  const runner1 = new WakesRunner(cfg1, { skipVerification: true });
+  const ac1 = new AbortController();
+  const run1 = runner1.run(ac1.signal);
+  try {
+    await waitDirect(cfg1.name, () => srv1.streamCount() === 1);
+    expect(srv1.seenTicketRequests.at(-1)).toEqual({ lanes: ["tilori", "market"], frames: "wake" });
+
+    // `auth --no-market` changes saved setting while listener is running -> prints one-line restart note for `start`
+    const offRes = await captureStderr(() =>
+      runCli(["auth", "--agent", "alice", "--url", srv1.tiloriUrl, "--no-market"], { promptDeps }),
+    );
+    expect(isMarketDisabled(acc1.account, srv1.tiloriUrl)).toBe(true);
+    expect(offRes.stderr.trim().split("\n")).toHaveLength(1);
+    expect(offRes.stderr).toContain('Running listener "live-market-on" keeps its current Market setting until restarted');
+    expect(offRes.stderr).toContain("start --connection live-market-on");
+    expect(offRes.result.note).toBe(offRes.stderr.trim());
+
+    // Re-running `auth` (keeping it off) or `auth --no-market` again (already off) does NOT print the restart note
+    const reAuth = await captureStderr(() =>
+      runCli(["auth", "--agent", "alice", "--url", srv1.tiloriUrl], { promptDeps }),
+    );
+    expect(reAuth.stderr).not.toContain("Running listener");
+    expect(reAuth.stderr).toContain("Market stays off");
+
+    const repeatOff = await captureStderr(() =>
+      runCli(["auth", "--agent", "alice", "--url", srv1.tiloriUrl, "--no-market"], { promptDeps }),
+    );
+    expect(repeatOff.stderr).not.toContain("Running listener");
+
+    // Live runner status still reflects the Market lane it started with (no market: "off")
+    expect(runner1.status().marketEndpoint).toBe(srv1.marketUrl);
+    expect(runner1.status().market).toBeUndefined();
+    const liveStatus1 = await controlConnection(cfg1.name, "status", { launcherEntry: "/tmp/x.js" });
+    expect(liveStatus1.marketEndpoint).toBe(srv1.marketUrl);
+    expect(liveStatus1.market).toBeUndefined();
+    expect(srv1.seenTicketRequests.at(-1)).toEqual({ lanes: ["tilori", "market"], frames: "wake" });
+  } finally {
+    ac1.abort();
+    await run1;
+  }
+
+  // Once stopped, offline status reads market.json for the next start
+  const offlineStatus1 = await controlConnection(cfg1.name, "status", { launcherEntry: "/tmp/x.js" });
+  expect(offlineStatus1.marketEndpoint).toBeNull();
+  expect(offlineStatus1.market).toBe("off");
+
+  // 2) Reverse: start attach runner with Market OFF, then run `connect-market` while running
+  const srv2 = await startMockWakeServer(API_KEY);
+  const codex2 = await startMockCodexServer(srv2.tiloriUrl);
+  const acc2 = ensureAccount(srv2.tiloriUrl, "alice");
+  writeKey(acc2, API_KEY);
+  writeMarketDisabled(acc2.account, srv2.tiloriUrl);
+
+  const cfg2: ConnectionConfig = {
+    version: 2,
+    name: "live-market-off",
+    mode: "attach",
+    delivery: "socket",
+    agent: "alice",
+    endpoint: srv2.tiloriUrl,
+    account: acc2.account,
+    threadId: THREAD_ID,
+    socket: codex2.sock,
+  };
+  writeConnection(cfg2);
+  writeNotificationOwner(acc2.account, cfg2.name);
+
+  const runner2 = new WakesRunner(cfg2, { skipVerification: true });
+  const ac2 = new AbortController();
+  const run2 = runner2.run(ac2.signal);
+  try {
+    await waitDirect(cfg2.name, () => srv2.streamCount() === 1);
+    expect(srv2.seenTicketRequests.at(-1)).toEqual({ lanes: ["tilori"], frames: "wake" });
+    expect(srv2.seenPaths).not.toContain("/mcp/v1");
+
+    // `connect-market` changes saved setting while attach listener is running -> prints one-line disconnect + attach note
+    const onRes = await captureStderr(() =>
+      runCli(["connect-market", "--agent", "alice", "--url", srv2.tiloriUrl, "--market", srv2.marketUrl]),
+    );
+    expect(isMarketDisabled(acc2.account, srv2.tiloriUrl)).toBe(false);
+    expect(onRes.stderr.trim().split("\n")).toHaveLength(1);
+    expect(onRes.stderr).toContain('Running listener "live-market-off" keeps its current Market setting until restarted');
+    expect(onRes.stderr).toContain("disconnect --connection live-market-off");
+    expect(onRes.stderr).toContain(`attach --connection live-market-off --thread ${THREAD_ID}`);
+    expect(onRes.result.note).toBe(onRes.stderr.trim());
+
+    // Re-running `connect-market` with the same URL does NOT change the setting -> no restart note
+    const sameUrl = await captureStderr(() =>
+      runCli(["connect-market", "--agent", "alice", "--url", srv2.tiloriUrl, "--market", srv2.marketUrl]),
+    );
+    expect(sameUrl.stderr).not.toContain("Running listener");
+
+    // Live runner status still reflects Market off while running
+    expect(runner2.status().marketEndpoint).toBeNull();
+    expect(runner2.status().market).toBe("off");
+    const liveStatus2 = await controlConnection(cfg2.name, "status", { launcherEntry: "/tmp/x.js" });
+    expect(liveStatus2.marketEndpoint).toBeNull();
+    expect(liveStatus2.market).toBe("off");
+    expect(srv2.seenPaths).not.toContain("/mcp/v1");
+  } finally {
+    ac2.abort();
+    await run2;
+  }
+
+  // Once stopped, offline status reflects the enabled Market URL for the next start
+  const offlineStatus2 = await controlConnection(cfg2.name, "status", { launcherEntry: "/tmp/x.js" });
+  expect(offlineStatus2.marketEndpoint).toBe(srv2.marketUrl);
+  expect(offlineStatus2.market).toBeUndefined();
+}, 20_000);
