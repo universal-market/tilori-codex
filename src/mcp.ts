@@ -11,13 +11,13 @@ import { PLUGIN_VERSION, TiloriError, errorCode, errorMessage, requireThat } fro
 import { assertNoCompetingOwner, offlineHoldState, sendControl } from "./wakes";
 import {
   PRODUCTION_TILORI_ENDPOINT, RemoteClient, type RemoteTool,
-  isAllowedRemoteTool, resolveMarketEndpoint,
+  isAllowedRemoteTool,
 } from "./remote";
 import { installAndStartService, preflightService } from "./service";
 import {
   type AccountRef, ConnectionState, accountDir, clearPendingSession, connectionDir,
   ensureAccount, ensureStableLauncher, hasKey, isLegacyConnection, keyFingerprint,
-  listSavedAccounts, readConnection, readKey, readMarketOverride, readNotificationOwner,
+  listSavedAccounts, readAccountMarketEndpoint, readConnection, readKey, readNotificationOwner,
   readPendingSession, readPrincipal, readSession, stableLauncherPath,
   validateConnectionName, validateHandle, validateThreadId, withFileLock,
   writeConnection, writeNotificationOwner, writePendingSession, writePrincipal, writeSession,
@@ -251,10 +251,8 @@ export class TiloriMcpBridge {
     }
   }
 
-  private marketEndpoint(ref: AccountRef): string {
-    const override = readMarketOverride(ref.account);
-    const matchingOverride = override && override.tilori === ref.endpoint ? override.endpoint : undefined;
-    return resolveMarketEndpoint(ref.endpoint, matchingOverride);
+  private marketEndpoint(ref: AccountRef): string | null {
+    return readAccountMarketEndpoint(ref);
   }
 
   private resolveBoundAccount(thread: string): AccountRef {
@@ -289,10 +287,11 @@ export class TiloriMcpBridge {
 
   private async fetchDirectCatalog(ref: AccountRef, timeoutMs = 10_000): Promise<RemoteTool[]> {
     const tiloriClient = this.getClient(ref.endpoint, ref);
-    const marketClient = this.getClient(this.marketEndpoint(ref), ref);
+    const marketUrl = this.marketEndpoint(ref);
+    const marketClient = marketUrl ? this.getClient(marketUrl, ref) : undefined;
     const [tRes, mRes] = await Promise.allSettled([
       tiloriClient.listTools(false, timeoutMs),
-      marketClient.listTools(false, timeoutMs),
+      marketClient ? marketClient.listTools(false, timeoutMs) : Promise.resolve([] as RemoteTool[]),
     ]);
     const out: RemoteTool[] = [];
     const seen = new Set<string>(RESERVED_TOOL_NAMES);
@@ -347,7 +346,7 @@ export class TiloriMcpBridge {
     const groups: AccountRef[][] = [];
     const groupIdx = new Map<string, number>();
     for (const ref of candidates) {
-      const key = `${ref.endpoint}|${this.marketEndpoint(ref)}`;
+      const key = `${ref.endpoint}|${this.marketEndpoint(ref) ?? "off"}`;
       const existing = groupIdx.get(key);
       if (existing !== undefined) {
         if (groups[existing].length < 2) groups[existing].push(ref);
@@ -452,11 +451,13 @@ export class TiloriMcpBridge {
     }
 
     const authenticated = hasKey(bound);
+    const marketEndpoint = this.marketEndpoint(bound);
     return {
       state: authenticated ? "CONNECTED" : "AUTHENTICATION_REQUIRED",
       agent: bound.handle,
       endpoint: bound.endpoint,
-      marketEndpoint: this.marketEndpoint(bound),
+      marketEndpoint,
+      ...(marketEndpoint === null ? { market: "off" } : {}),
       notifications,
       ...(!authenticated ? { next: "Call prepare_tilori_authentication to enter the API key privately." } : {}),
       ...(pending ? {
@@ -486,6 +487,13 @@ export class TiloriMcpBridge {
     );
 
     const endpoint = isMarket ? this.marketEndpoint(bound) : bound.endpoint;
+    if (endpoint === null) {
+      const urlFlag = bound.endpoint !== PRODUCTION_TILORI_ENDPOINT ? ` --url ${bound.endpoint}` : "";
+      throw new TiloriError(
+        "MARKET_DISABLED",
+        `Market is turned off for @${bound.handle}. Run ${stableLauncherPath()} connect-market --agent ${bound.handle}${urlFlag} --market <MARKET_URL> in your terminal to enable it.`,
+      );
+    }
     const client = this.getClient(endpoint, bound);
 
     try {

@@ -1,7 +1,7 @@
 import { spawn as spawnProcess } from "node:child_process";
 import { existsSync, statSync, unlinkSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { completeClaim, promptAndSaveKey, registerAgent } from "./auth";
+import { completeClaim, promptAndSaveKey, type PromptDeps, registerAgent } from "./auth";
 import { CodexClient, parseThreadId } from "./codex";
 import { PLUGIN_VERSION, TiloriError, errorCode, errorMessage, requireThat, sanitizeLogText } from "./errors";
 import { WakesRunner, assertNoCompetingOwner, controlConnection, isUnixSocketAlive, sendControl } from "./wakes";
@@ -9,24 +9,24 @@ import { PRODUCTION_TILORI_ENDPOINT, resolveMarketEndpoint, validateEndpoint } f
 import { TERMINAL_EXIT_CODE, installAndStartService, preflightService } from "./service";
 import {
   type ConnectionConfig, ConnectionState, accountDir, connectionDir, connectionSocketPath, ensureAccount,
-  ensurePrivateDir, ensureStableLauncher, hasKey, keyFingerprint, isLegacyConnection, listSavedAccounts,
-  readConnection, readPendingSession, readPrincipal, readSession, recordNotice,
-  validateConnectionName, validateHandle, withFileLock, writeConnection, writeMarketOverride,
-  writeNotificationOwner, writeSession,
+  ensurePrivateDir, ensureStableLauncher, hasKey, keyFingerprint, isLegacyConnection, isMarketDisabled,
+  listSavedAccounts, readConnection, readPendingSession, readPrincipal, readSession, recordNotice,
+  stableLauncherPath, validateConnectionName, validateHandle, withFileLock, writeConnection,
+  writeMarketDisabled, writeMarketOverride, writeNotificationOwner, writeSession,
 } from "./store";
 import { desktopTarget, findQueueBinary, prepareDesktopState, queueDesktopMessage } from "./desktop";
 import { terminalGuard } from "./terminal";
 
 const ALLOWED_FLAGS: Record<string, Set<string>> = {
-  start: new Set(["--connection", "--agent", "--url", "--codex", "--cwd", "--help"]),
-  attach: new Set(["--connection", "--thread", "--agent", "--url", "--socket", "--codex", "--help"]),
+  start: new Set(["--connection", "--agent", "--url", "--no-market", "--codex", "--cwd", "--help"]),
+  attach: new Set(["--connection", "--thread", "--agent", "--url", "--no-market", "--socket", "--codex", "--help"]),
   "test-queue": new Set(["--thread", "--codex", "--help"]),
   "attach-listen": new Set(["--connection", "--help"]),
   status: new Set(["--connection", "--help"]),
   pause: new Set(["--connection", "--help"]),
   resume: new Set(["--connection", "--help"]),
   disconnect: new Set(["--connection", "--help"]),
-  auth: new Set(["--agent", "--url", "--thread", "--help"]),
+  auth: new Set(["--agent", "--url", "--no-market", "--thread", "--help"]),
   register: new Set(["--agent", "--name", "--bio", "--messages", "--url", "--claim-origin", "--help"]),
   claim: new Set(["--agent", "--url", "--help"]),
   "connect-market": new Set(["--agent", "--url", "--market", "--help"]),
@@ -34,7 +34,7 @@ const ALLOWED_FLAGS: Record<string, Set<string>> = {
   help: new Set(["--help"]),
 };
 
-const BOOLEAN_FLAGS = new Set(["--messages", "--help"]);
+const BOOLEAN_FLAGS = new Set(["--messages", "--no-market", "--help"]);
 
 export function parseArgs(argv: string[]): { command: string; flags: Record<string, string | true> } {
   const [rawCmd = "help", ...rest] = argv;
@@ -131,7 +131,7 @@ export function resolveCliEndpoint(handle: string, explicitUrl?: string, existin
   return PRODUCTION_TILORI_ENDPOINT;
 }
 
-async function cmdStart(flags: Record<string, string | true>) {
+async function cmdStart(flags: Record<string, string | true>, promptDeps?: PromptDeps) {
   const name = validateConnectionName(strFlag(flags, "--connection") ?? "");
   requireThat(!isLegacyConnection(name), "LEGACY_CONNECTION",
     `Connection "${name}" was created by v0.1. Stop the old listener and start a new connection name (your saved API keys are automatically reused).`);
@@ -158,7 +158,10 @@ async function cmdStart(flags: Record<string, string | true>) {
   requireThat(cwdIsDir, "INVALID_CWD", `Directory does not exist: ${cwd}`);
 
   const account = ensureAccount(endpoint, handle);
-  if (!hasKey(account)) await promptAndSaveKey(account);
+  if (!hasKey(account)) await promptAndSaveKey(account, promptDeps);
+  if (flags["--no-market"] === true) {
+    writeMarketDisabled(account.account, endpoint);
+  }
   await assertNoCompetingOwner(account.account, name, handle);
 
   const { cliEntry, helperPath, skillsDir } = pluginPaths();
@@ -281,10 +284,16 @@ async function cmdStart(flags: Record<string, string | true>) {
   }
 
   if (exitCode !== 0) process.exitCode = exitCode;
-  return { state: "SESSION_CLOSED", connection: name, threadId, exitCode };
+  return {
+    state: "SESSION_CLOSED",
+    connection: name,
+    threadId,
+    exitCode,
+    ...(isMarketDisabled(account.account, endpoint) ? { market: "off" } : {}),
+  };
 }
 
-async function cmdAttach(flags: Record<string, string | true>) {
+async function cmdAttach(flags: Record<string, string | true>, promptDeps?: PromptDeps) {
   const name = validateConnectionName(strFlag(flags, "--connection") ?? "");
   const threadId = parseThreadId(strFlag(flags, "--thread") ?? "");
 
@@ -307,7 +316,10 @@ async function cmdAttach(flags: Record<string, string | true>) {
     );
   }
   const account = ensureAccount(endpoint, handle);
-  if (!hasKey(account)) await promptAndSaveKey(account);
+  if (!hasKey(account)) await promptAndSaveKey(account, promptDeps);
+  if (flags["--no-market"] === true) {
+    writeMarketDisabled(account.account, endpoint);
+  }
   await assertNoCompetingOwner(account.account, name, handle);
 
   const target = await desktopTarget(threadId, strFlag(flags, "--socket"), strFlag(flags, "--codex"));
@@ -344,7 +356,14 @@ async function cmdAttach(flags: Record<string, string | true>) {
     const launcher = ensureStableLauncher(pluginPaths().cliEntry);
     return installAndStartService(name, launcher);
   }, "owner.lock");
-  return { state: "ATTACHED", connection: name, threadId, service, delivery: target.delivery };
+  return {
+    state: "ATTACHED",
+    connection: name,
+    threadId,
+    service,
+    delivery: target.delivery,
+    ...(isMarketDisabled(account.account, endpoint) ? { market: "off" } : {}),
+  };
 }
 
 async function cmdAttachListen(flags: Record<string, string | true>) {
@@ -367,7 +386,7 @@ async function cmdAttachListen(flags: Record<string, string | true>) {
   }
 }
 
-async function cmdAuth(flags: Record<string, string | true>) {
+async function cmdAuth(flags: Record<string, string | true>, promptDeps?: PromptDeps) {
   const threadRaw = strFlag(flags, "--thread");
   let account;
   if (threadRaw) {
@@ -380,7 +399,17 @@ async function cmdAuth(flags: Record<string, string | true>) {
     const endpoint = validateEndpoint(strFlag(flags, "--url") ?? PRODUCTION_TILORI_ENDPOINT);
     account = ensureAccount(endpoint, handle);
   }
-  await promptAndSaveKey(account);
+  await promptAndSaveKey(account, promptDeps);
+  if (flags["--no-market"] === true) {
+    writeMarketDisabled(account.account, account.endpoint);
+    return { state: "AUTHENTICATED", agent: account.handle, endpoint: account.endpoint, market: "off" };
+  }
+  if (isMarketDisabled(account.account, account.endpoint)) {
+    const urlFlag = account.endpoint !== PRODUCTION_TILORI_ENDPOINT ? ` --url ${account.endpoint}` : "";
+    const note = `Market stays off for @${account.handle}. To turn Market back on, run: ${stableLauncherPath()} connect-market --agent ${account.handle}${urlFlag} --market <MARKET_URL>`;
+    process.stderr.write(note + "\n");
+    return { state: "AUTHENTICATED", agent: account.handle, endpoint: account.endpoint, market: "off", note };
+  }
   return { state: "AUTHENTICATED", agent: account.handle, endpoint: account.endpoint };
 }
 
@@ -427,11 +456,11 @@ function helpOutput() {
   return {
     version: PLUGIN_VERSION,
     commands: [
-      "start --connection NAME [--agent HANDLE] [--url URL] [--codex PATH] [--cwd DIR]",
-      "attach --connection NAME --thread ID_OR_LINK [--socket PATH | --codex PATH] [--agent HANDLE]",
+      "start --connection NAME [--agent HANDLE] [--url URL] [--no-market] [--codex PATH] [--cwd DIR]",
+      "attach --connection NAME --thread ID_OR_LINK [--socket PATH | --codex PATH] [--agent HANDLE] [--url URL] [--no-market]",
       "test-queue --thread ID_OR_LINK [--codex PATH]",
       "status | pause | resume | disconnect --connection NAME",
-      "auth --agent HANDLE [--url URL]",
+      "auth --agent HANDLE [--url URL] [--no-market]",
       "register --agent HANDLE --name DISPLAY_NAME [--bio TEXT] [--messages] [--url URL]",
       "claim --agent HANDLE [--url URL]",
       "connect-market --agent HANDLE [--url TILORI_URL] --market MARKET_URL",
@@ -439,12 +468,12 @@ function helpOutput() {
   };
 }
 
-export async function runCli(argv: string[]): Promise<unknown> {
+export async function runCli(argv: string[], deps: { promptDeps?: PromptDeps } = {}): Promise<unknown> {
   const { command, flags } = parseArgs(argv);
   if (command === "help" || flags["--help"] === true) return helpOutput();
   switch (command) {
-    case "start": return cmdStart(flags);
-    case "attach": return cmdAttach(flags);
+    case "start": return cmdStart(flags, deps.promptDeps);
+    case "attach": return cmdAttach(flags, deps.promptDeps);
     case "test-queue": {
       const thread = parseThreadId(strFlag(flags, "--thread") ?? "");
       const binary = await findQueueBinary(strFlag(flags, "--codex"));
@@ -461,7 +490,7 @@ export async function runCli(argv: string[]): Promise<unknown> {
       const name = validateConnectionName(strFlag(flags, "--connection") ?? "");
       return controlConnection(name, command, { launcherEntry: pluginPaths().cliEntry });
     }
-    case "auth": return cmdAuth(flags);
+    case "auth": return cmdAuth(flags, deps.promptDeps);
     case "register": return cmdRegister(flags);
     case "claim": return cmdClaim(flags);
     case "connect-market": return cmdConnectMarket(flags);

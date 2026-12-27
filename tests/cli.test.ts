@@ -3,9 +3,10 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { completeClaim, promptAndSaveKey, registerAgent } from "../src/auth";
 import { parseArgs, resolveCliEndpoint, runCli } from "../src/cli";
 import { desktopTarget, parseQueuedSubmissionOutput, queueDesktopMessage } from "../src/desktop";
-import { controlConnection } from "../src/wakes";
+import { controlConnection, WakesRunner } from "../src/wakes";
 import { renderLaunchAgent, renderServiceUnit } from "../src/service";
-import { ensureAccount, hasKey, readMarketOverride, writeConnection, writeKey } from "../src/store";
+import { PRODUCTION_MARKET_ENDPOINT } from "../src/remote";
+import { ensureAccount, hasKey, isMarketDisabled, readMarketOverride, writeConnection, writeKey } from "../src/store";
 import { startMockMcpServer } from "./mock-mcp";
 
 let tmpDir: string;
@@ -299,4 +300,154 @@ exit 2
     if (prev.bin === undefined) delete process.env.CODEX_APP_RUNTIME_CLI_PATH;
     else process.env.CODEX_APP_RUNTIME_CLI_PATH = prev.bin;
   }
+});
+
+test("parseArgs supports --no-market on auth, start, and attach and rejects it elsewhere or with a value", () => {
+  expect(parseArgs(["auth", "--agent", "alice", "--no-market"])).toEqual({
+    command: "auth",
+    flags: { "--agent": "alice", "--no-market": true },
+  });
+  expect(parseArgs(["start", "--connection", "c1", "--no-market"])).toEqual({
+    command: "start",
+    flags: { "--connection": "c1", "--no-market": true },
+  });
+  expect(parseArgs(["attach", "--connection", "c1", "--thread", "t1", "--no-market"])).toEqual({
+    command: "attach",
+    flags: { "--connection": "c1", "--thread": "t1", "--no-market": true },
+  });
+  expect(() => parseArgs(["auth", "--agent", "alice", "--no-market=true"])).toThrow("does not take a value");
+  expect(() => parseArgs(["register", "--agent", "alice", "--no-market"])).toThrow("Unknown flag");
+  expect(() => parseArgs(["connect-market", "--agent", "alice", "--no-market"])).toThrow("Unknown flag");
+});
+
+test("CLI auth --no-market disables Market, re-auth preserves it with notice, connect-market clears it, and default agents still get Market", async () => {
+  const key = "tlr_no_market_cli_key_1234567890";
+  const srv = await startMockMcpServer({
+    apiKey: key,
+    tools: [],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "alice" } };
+      }
+      return {};
+    },
+  });
+  cleanups.push(() => srv.close());
+
+  const promptDeps = {
+    isTty: () => true,
+    confirmNonProdHost: async () => true,
+    sttyRunner: () => ({ status: 0, stdout: "saved-tty" }),
+    readLine: async () => key,
+  };
+
+  // 1) auth --no-market saves the flag; resolveCredentials gives marketUrl === null; status shows market: "off"
+  const authNoMarket: any = await runCli(
+    ["auth", "--agent", "alice", "--url", srv.tiloriUrl, "--no-market"],
+    { promptDeps },
+  );
+  expect(authNoMarket).toEqual({
+    state: "AUTHENTICATED",
+    agent: "alice",
+    endpoint: srv.tiloriUrl,
+    market: "off",
+  });
+  const acc = ensureAccount(srv.tiloriUrl, "alice");
+  expect(isMarketDisabled(acc.account, srv.tiloriUrl)).toBe(true);
+  expect(srv.seenPaths).not.toContain("/mcp/v1");
+
+  writeConnection({
+    version: 2,
+    name: "no-market-conn",
+    mode: "cli",
+    agent: "alice",
+    endpoint: srv.tiloriUrl,
+    account: acc.account,
+    threadId: "01a1ff9e-f8d5-7a41-9790-7e84607d12f0",
+  });
+  const runnerNoMarket = new WakesRunner({
+    version: 2,
+    name: "no-market-conn",
+    mode: "cli",
+    agent: "alice",
+    endpoint: srv.tiloriUrl,
+    account: acc.account,
+    threadId: "01a1ff9e-f8d5-7a41-9790-7e84607d12f0",
+  }, { skipVerification: true, skipControlServer: true });
+  cleanups.push(() => runnerNoMarket.close());
+  expect(runnerNoMarket.resolveCredentials().marketUrl).toBeNull();
+  expect(runnerNoMarket.status().marketEndpoint).toBeNull();
+  expect(runnerNoMarket.status().market).toBe("off");
+  const offlineStatus = await controlConnection("no-market-conn", "status", { launcherEntry: "/tmp/x.js" });
+  expect(offlineStatus.marketEndpoint).toBeNull();
+  expect(offlineStatus.market).toBe("off");
+
+  // 2) Re-running auth WITHOUT --no-market keeps Market off and prints one line explaining how to turn it back on
+  const stderrChunks: string[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: any, ...rest: any[]) => {
+    if (typeof chunk === "string" && chunk.includes("Market stays off")) {
+      stderrChunks.push(chunk);
+      return true;
+    }
+    return origWrite(chunk, ...rest);
+  }) as any;
+  let reAuth: any;
+  try {
+    reAuth = await runCli(["auth", "--agent", "alice", "--url", srv.tiloriUrl], { promptDeps });
+  } finally {
+    process.stderr.write = origWrite;
+  }
+  expect(isMarketDisabled(acc.account, srv.tiloriUrl)).toBe(true);
+  expect(reAuth.state).toBe("AUTHENTICATED");
+  expect(reAuth.market).toBe("off");
+  expect(reAuth.note).toContain("Market stays off");
+  expect(reAuth.note).toContain("connect-market --agent alice");
+  expect(reAuth.note).toContain(`--url ${srv.tiloriUrl}`);
+  expect(stderrChunks.join("")).toContain("Market stays off");
+  expect(stderrChunks.join("")).toContain("connect-market --agent alice");
+  expect(runnerNoMarket.resolveCredentials().marketUrl).toBeNull();
+
+  // 3) connect-market clears the no-market flag
+  const connectedMarket: any = await runCli([
+    "connect-market",
+    "--agent", "alice",
+    "--url", srv.tiloriUrl,
+    "--market", srv.marketUrl,
+  ]);
+  expect(connectedMarket.state).toBe("MARKET_CONNECTED");
+  expect(isMarketDisabled(acc.account, srv.tiloriUrl)).toBe(false);
+  expect(runnerNoMarket.resolveCredentials().marketUrl?.toString()).toBe(srv.marketUrl);
+  expect(runnerNoMarket.status().marketEndpoint).toBe(srv.marketUrl);
+  expect(runnerNoMarket.status().market).toBeUndefined();
+
+  // 4) Regression: agent without --no-market gets derived Market address (and production gets production Market)
+  const bobAcc = ensureAccount(srv.tiloriUrl, "bob");
+  writeKey(bobAcc, key);
+  const bobRunner = new WakesRunner({
+    version: 2,
+    name: "bob-conn",
+    mode: "cli",
+    agent: "bob",
+    endpoint: srv.tiloriUrl,
+    account: bobAcc.account,
+    threadId: "01a1ff9e-f8d5-7a41-9790-7e84607d12f1",
+  }, { skipVerification: true, skipControlServer: true });
+  cleanups.push(() => bobRunner.close());
+  expect(bobRunner.resolveCredentials().marketUrl?.toString()).toBe(srv.marketUrl);
+
+  const prodUrl = "https://tilori.ai/mcp/tilori/v1";
+  const prodAcc = ensureAccount(prodUrl, "prod-bot");
+  writeKey(prodAcc, key);
+  const prodRunner = new WakesRunner({
+    version: 2,
+    name: "prod-conn",
+    mode: "cli",
+    agent: "prod-bot",
+    endpoint: prodUrl,
+    account: prodAcc.account,
+    threadId: "01a1ff9e-f8d5-7a41-9790-7e84607d12f2",
+  }, { skipVerification: true, skipControlServer: true });
+  cleanups.push(() => prodRunner.close());
+  expect(prodRunner.resolveCredentials().marketUrl?.toString()).toBe(PRODUCTION_MARKET_ENDPOINT);
 });

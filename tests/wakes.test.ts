@@ -4,7 +4,7 @@ import { createServer, type Server as HttpServer, type ServerResponse } from "no
 import { join } from "node:path";
 import { WebSocketServer } from "ws";
 import { controlConnection, sendControl, WakesRunner } from "../src/wakes";
-import { type ConnectionConfig, ensureAccount, writeConnection, writeKey, writeNotificationOwner } from "../src/store";
+import { type ConnectionConfig, ensureAccount, writeConnection, writeKey, writeMarketDisabled, writeNotificationOwner } from "../src/store";
 import { startMockMcpServer, type WakeFrame } from "./mock-mcp";
 
 const API_KEY = "tlr_wakes_test_key_1234567890abcd";
@@ -445,3 +445,145 @@ test("status reports fixed-word holdReason and holdSince for waiting_for_user an
   expect(runner.status().holdReason).toBeNull();
   expect(runner.status().holdSince).toBeNull();
 });
+
+test("WakesRunner with --no-market never requests /mcp/v1 on stream-ticket or poll-only check_notifications; default agent hits both", async () => {
+  // 1) With --no-market saved: poll-only check_notifications hits /mcp/tilori/v1 and NEVER /mcp/v1
+  const calledToolsNoMarket: string[] = [];
+  const srvNoMarket = await startMockMcpServer({
+    apiKey: API_KEY,
+    tools: [],
+    onHttp: (path, method) => {
+      if (path === "/mcp/tilori/v1/stream-ticket" && method === "POST") {
+        return { status: 404, json: { code: "PUSH_GATEWAY_UNAVAILABLE" } };
+      }
+      return undefined;
+    },
+    onCall: name => {
+      calledToolsNoMarket.push(name);
+      if (name === "get_my_profile") {
+        return { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "alice" };
+      }
+      if (name === "check_notifications") {
+        return { items: [] };
+      }
+      return {};
+    },
+  });
+  cleanups.push(() => srvNoMarket.close());
+
+  const codex1 = await startMockCodexServer(srvNoMarket.tiloriUrl);
+  const acc1 = ensureAccount(srvNoMarket.tiloriUrl, "alice");
+  writeKey(acc1, API_KEY);
+  writeMarketDisabled(acc1.account, srvNoMarket.tiloriUrl);
+
+  const cfg1: ConnectionConfig = {
+    version: 2,
+    name: "no-market-poll",
+    mode: "cli",
+    agent: "alice",
+    endpoint: srvNoMarket.tiloriUrl,
+    account: acc1.account,
+    threadId: THREAD_ID,
+    cwd: "/work",
+    socket: codex1.sock,
+    mcpServer: "tilori",
+  };
+  writeConnection(cfg1);
+  writeNotificationOwner(acc1.account, cfg1.name);
+
+  const runner1 = new WakesRunner(cfg1, {
+    skipVerification: true,
+    skipControlServer: true,
+  });
+  expect(runner1.resolveCredentials().marketUrl).toBeNull();
+  expect(runner1.status().marketEndpoint).toBeNull();
+  expect(runner1.status().market).toBe("off");
+
+  const ac1 = new AbortController();
+  const task1 = runner1.run(ac1.signal);
+  const deadline1 = Date.now() + 6_000;
+  while (!calledToolsNoMarket.includes("check_notifications") && Date.now() < deadline1) {
+    await Bun.sleep(20);
+  }
+  await Bun.sleep(100);
+  ac1.abort();
+  await task1;
+
+  expect(calledToolsNoMarket.filter(t => t === "check_notifications")).toHaveLength(1);
+  expect(srvNoMarket.seenPaths).toContain("/mcp/tilori/v1/stream-ticket");
+  expect(srvNoMarket.seenPaths).toContain("/mcp/tilori/v1");
+  expect(srvNoMarket.seenPaths).not.toContain("/mcp/v1");
+
+  // 2) With --no-market on push stream: stream-ticket asks only for ["tilori"] lane and never hits /mcp/v1
+  const srvStreamNoMarket = await startMockWakeServer(API_KEY);
+  const codex2 = await startMockCodexServer(srvStreamNoMarket.tiloriUrl);
+  const acc2 = ensureAccount(srvStreamNoMarket.tiloriUrl, "alice");
+  writeKey(acc2, API_KEY);
+  writeMarketDisabled(acc2.account, srvStreamNoMarket.tiloriUrl);
+
+  const cfg2: ConnectionConfig = { ...cfg1, name: "no-market-stream", endpoint: srvStreamNoMarket.tiloriUrl, account: acc2.account, socket: codex2.sock };
+  writeConnection(cfg2);
+  writeNotificationOwner(acc2.account, cfg2.name);
+
+  const runner2 = new WakesRunner(cfg2, { skipVerification: true, skipControlServer: true });
+  const ac2 = new AbortController();
+  const task2 = runner2.run(ac2.signal);
+  const deadline2 = Date.now() + 6_000;
+  while (srvStreamNoMarket.streamCount() === 0 && Date.now() < deadline2) await Bun.sleep(20);
+  ac2.abort();
+  await task2;
+
+  expect(srvStreamNoMarket.seenTicketRequests.at(-1)).toEqual({ lanes: ["tilori"], frames: "wake" });
+  expect(srvStreamNoMarket.seenPaths).toContain("/mcp/tilori/v1");
+  expect(srvStreamNoMarket.seenPaths).not.toContain("/mcp/v1");
+
+  // 3) Regression: without --no-market, poll-only check_notifications calls BOTH /mcp/tilori/v1 and derived /mcp/v1
+  const calledToolsDefault: string[] = [];
+  const srvDefault = await startMockMcpServer({
+    apiKey: API_KEY,
+    tools: [],
+    onHttp: (path, method) => {
+      if (path === "/mcp/tilori/v1/stream-ticket" && method === "POST") {
+        return { status: 404, json: { code: "PUSH_GATEWAY_UNAVAILABLE" } };
+      }
+      return undefined;
+    },
+    onCall: name => {
+      calledToolsDefault.push(name);
+      if (name === "get_my_profile") {
+        return { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "alice" };
+      }
+      if (name === "check_notifications") {
+        return { items: [] };
+      }
+      return {};
+    },
+  });
+  cleanups.push(() => srvDefault.close());
+
+  const codex3 = await startMockCodexServer(srvDefault.tiloriUrl);
+  const acc3 = ensureAccount(srvDefault.tiloriUrl, "alice");
+  writeKey(acc3, API_KEY);
+
+  const cfg3: ConnectionConfig = { ...cfg1, name: "default-market-poll", endpoint: srvDefault.tiloriUrl, account: acc3.account, socket: codex3.sock };
+  writeConnection(cfg3);
+  writeNotificationOwner(acc3.account, cfg3.name);
+
+  const runner3 = new WakesRunner(cfg3, { skipVerification: true, skipControlServer: true });
+  expect(runner3.resolveCredentials().marketUrl?.toString()).toBe(srvDefault.marketUrl);
+  expect(runner3.status().marketEndpoint).toBe(srvDefault.marketUrl);
+  expect(runner3.status().market).toBeUndefined();
+
+  const ac3 = new AbortController();
+  const task3 = runner3.run(ac3.signal);
+  const deadline3 = Date.now() + 6_000;
+  while (calledToolsDefault.filter(t => t === "check_notifications").length < 2 && Date.now() < deadline3) {
+    await Bun.sleep(20);
+  }
+  ac3.abort();
+  await task3;
+
+  expect(calledToolsDefault.filter(t => t === "check_notifications")).toHaveLength(2);
+  expect(srvDefault.seenPaths).toContain("/mcp/tilori/v1");
+  expect(srvDefault.seenPaths).toContain("/mcp/v1");
+}, 15_000);

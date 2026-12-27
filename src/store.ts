@@ -9,6 +9,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { TiloriError, requireThat, sanitizeLogText } from "./errors";
+import { resolveMarketEndpoint } from "./remote";
 
 export interface AccountRef {
   endpoint: string;
@@ -417,12 +418,38 @@ export function writePrincipal(account: string, principal: Principal): void {
   writeJsonAtomic(join(accountDir(account), "principal.json"), principal);
 }
 
-export function readMarketOverride(account: string): { tilori: string; endpoint: string } | undefined {
-  return readJson(join(accountDir(account), "market.json"));
+export interface MarketOverride {
+  version?: number;
+  tilori: string;
+  endpoint?: string;
+  disabled?: boolean;
+}
+
+export function readMarketOverride(account: string): MarketOverride | undefined {
+  return readJson<MarketOverride>(join(accountDir(account), "market.json"));
 }
 
 export function writeMarketOverride(account: string, tilori: string, endpoint: string): void {
   writeJsonAtomic(join(accountDir(account), "market.json"), { version: 1, tilori, endpoint });
+}
+
+export function writeMarketDisabled(account: string, tilori: string): void {
+  writeJsonAtomic(join(accountDir(account), "market.json"), { version: 1, tilori, disabled: true });
+}
+
+export function isMarketDisabled(account: string, tilori: string): boolean {
+  const rec = readMarketOverride(account);
+  return Boolean(rec && rec.disabled === true && rec.tilori === tilori);
+}
+
+/** Resolves the Market MCP endpoint for an account, or `null` when Market is turned off. */
+export function readAccountMarketEndpoint(ref: Pick<AccountRef, "account" | "endpoint">): string | null {
+  const override = readMarketOverride(ref.account);
+  if (override && override.tilori === ref.endpoint) {
+    if (override.disabled === true) return null;
+    if (override.endpoint) return resolveMarketEndpoint(ref.endpoint, override.endpoint);
+  }
+  return resolveMarketEndpoint(ref.endpoint);
 }
 
 export function readNotificationOwner(account: string): string | undefined {

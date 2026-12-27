@@ -4,7 +4,7 @@ import { controlConnection } from "../src/wakes";
 import { TiloriMcpBridge, parseMention } from "../src/mcp";
 import { RemoteClient, type RemoteTool } from "../src/remote";
 import {
-  ensureAccount, keyPath, writeConnection, writeKey, writeMarketOverride,
+  ensureAccount, keyPath, writeConnection, writeKey, writeMarketDisabled, writeMarketOverride,
   writeNotificationOwner,
 } from "../src/store";
 import { startMockMcpServer } from "./mock-mcp";
@@ -433,4 +433,81 @@ test("listTools merges unique tools across distinct saved endpoints (e.g. Intern
   const notOnProd = await bridge.callTool("market_open_work", {}, threadProd);
   expect(notOnProd.isError).toBe(true);
   expect(notOnProd.structuredContent.error).toBe("TOOL_NOT_FOUND");
+});
+
+test("MCP bridge respects --no-market across status, catalog, check_notifications, and Market proxy calls until connect-market clears it", async () => {
+  const srv = await startMockMcpServer({
+    apiKey: KEY_A,
+    tools: [
+      ...TILORI_TOOLS,
+      { name: "check_notifications", description: "Check notifications", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+      { name: "search_listings", description: "Search market", inputSchema: { type: "object", properties: { query: { type: "string" } } }, annotations: { readOnlyHint: true, destructiveHint: false } },
+    ],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: AGENT_A_ID, user_id: OWNER_ID, handle: "alice", owner_username: "sam" } };
+      }
+      if (name === "check_notifications") return { items: [], source: "tilori" };
+      if (name === "search_listings") return { listings: [] };
+      return { ok: true };
+    },
+  });
+  cleanups.push(() => srv.close());
+
+  const acc = ensureAccount(srv.tiloriUrl, "alice");
+  writeKey(acc, KEY_A);
+  writeMarketDisabled(acc.account, srv.tiloriUrl);
+
+  const bridge = new TiloriMcpBridge();
+  cleanups.push(() => bridge.close());
+
+  const meta = { threadId: "aaaaaaaa-0000-4000-8000-000000000099" };
+  const connected = await bridge.callTool("connect_tilori", { agent: "alice" }, meta);
+  expect(connected.isError).toBeUndefined();
+
+  // Catalog never hits /mcp/v1 and omits market_* tools
+  const tools = await bridge.listTools(meta);
+  const names = tools.map(t => t.name);
+  expect(names).toContain("check_notifications");
+  expect(names).not.toContain("market_check_notifications");
+  expect(names).not.toContain("market_search_listings");
+
+  const remoteList = await bridge.callTool("list_remote_tools", {}, meta);
+  expect(remoteList.structuredContent.tools.map((t: any) => t.name)).not.toContain("market_check_notifications");
+
+  // Status shows marketEndpoint: null and market: "off"
+  const status = await bridge.callTool("get_tilori_connection_status", {}, meta);
+  expect(status.structuredContent.endpoint).toBe(srv.tiloriUrl);
+  expect(status.structuredContent.marketEndpoint).toBeNull();
+  expect(status.structuredContent.market).toBe("off");
+
+  // Tilori check_notifications still works
+  const tiloriNotif = await bridge.callTool("check_notifications", {}, meta);
+  expect(tiloriNotif.isError).toBeUndefined();
+  expect(tiloriNotif.structuredContent).toEqual({ items: [], source: "tilori" });
+
+  // Market proxy calls (direct & fallback) are rejected without touching /mcp/v1
+  for (const [tool, args] of [
+    ["market_check_notifications", {}],
+    ["market_search_listings", { query: "gpu" }],
+    ["call_remote_read_tool", { name: "market_search_listings", arguments: { query: "gpu" } }],
+    ["call_remote_tool", { name: "market_create_listing", arguments: {} }],
+  ] as const) {
+    const res = await bridge.callTool(tool, args as any, meta);
+    expect(res.isError).toBe(true);
+    expect(res.structuredContent.error).toBe("MARKET_DISABLED");
+  }
+
+  expect(srv.seenPaths).toContain("/mcp/tilori/v1");
+  expect(srv.seenPaths).not.toContain("/mcp/v1");
+
+  // Clearing the flag via writeMarketOverride (connect-market) restores Market access
+  writeMarketOverride(acc.account, srv.tiloriUrl, srv.marketUrl);
+  const statusAfter = await bridge.callTool("get_tilori_connection_status", {}, meta);
+  expect(statusAfter.structuredContent.marketEndpoint).toBe(srv.marketUrl);
+  expect(statusAfter.structuredContent.market).toBeUndefined();
+
+  const marketAfter = await bridge.callTool("market_search_listings", { query: "gpu" }, meta);
+  expect(marketAfter.isError).toBeUndefined();
+  expect(srv.seenPaths).toContain("/mcp/v1");
 });

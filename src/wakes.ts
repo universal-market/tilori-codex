@@ -4,7 +4,6 @@ import { loadConfig, runWakes, type TiloriConfig } from "@universal-market/tilor
 import type { QueueSidecarClient } from "./codex";
 import { CodexInjector, type CodexSocketClient, type HoldReason, type HoldState } from "./injector";
 import { TiloriError, errorCode, errorMessage, requireThat } from "./errors";
-import { resolveMarketEndpoint } from "./remote";
 import { installAndStartService, isServiceActive, removeService, stopService } from "./service";
 import {
   type AccountRef,
@@ -19,9 +18,9 @@ import {
   controlSocketPath,
   ensureStableLauncher,
   legacyControlSocketPath,
+  readAccountMarketEndpoint,
   readConnection,
   readKey,
-  readMarketOverride,
   readNotificationOwner,
 } from "./store";
 
@@ -47,8 +46,14 @@ export interface WakesStatus {
   threadId?: string;
   agent: string;
   endpoint: string;
+  marketEndpoint: string | null;
+  market?: "off";
   verified: boolean;
   lastError?: string;
+}
+
+function marketStatusFields(marketEndpoint: string | null): { marketEndpoint: string | null; market?: "off" } {
+  return marketEndpoint === null ? { marketEndpoint: null, market: "off" } : { marketEndpoint };
 }
 
 export function offlineHoldState(st: ConnectionState): HoldState {
@@ -230,6 +235,10 @@ export async function controlConnection(
       if (command === "status") {
         const mode = st.mode();
         const hold = offlineHoldState(st);
+        const marketEndpoint = readAccountMarketEndpoint({
+          endpoint: config.endpoint,
+          account: config.account,
+        });
         return {
           connection: name,
           delivery: config.delivery ?? "socket",
@@ -241,6 +250,7 @@ export async function controlConnection(
           threadId: config.threadId,
           agent: config.agent,
           endpoint: config.endpoint,
+          ...marketStatusFields(marketEndpoint),
           verified: st.isVerified(),
           lastError: st.get("last_error"),
         } satisfies WakesStatus;
@@ -411,6 +421,12 @@ export class WakesRunner {
       holdReason = injectorHold.reason;
       holdSince = injectorHold.since;
     }
+    const marketEndpoint = this.marketUrl !== undefined
+      ? (this.marketUrl ? this.marketUrl.toString() : null)
+      : readAccountMarketEndpoint({
+        endpoint: this.config.endpoint,
+        account: this.config.account,
+      });
     return {
       connection: this.config.name,
       delivery: this.config.delivery ?? "socket",
@@ -423,6 +439,7 @@ export class WakesRunner {
       threadId: this.config.threadId,
       agent: this.config.agent,
       endpoint: this.config.endpoint,
+      ...marketStatusFields(marketEndpoint),
       verified: this.state.isClosed() ? false : this.state.isVerified(),
       ...(this.lastError ? { lastError: this.lastError } : {}),
     };
@@ -481,7 +498,7 @@ export class WakesRunner {
     }
   }
 
-  private resolveCredentials() {
+  resolveCredentials() {
     const ref: AccountRef = {
       endpoint: this.config.endpoint,
       handle: this.config.agent,
@@ -491,9 +508,8 @@ export class WakesRunner {
     if (this.marketUrl !== undefined) {
       marketUrl = this.marketUrl;
     } else {
-      const override = readMarketOverride(this.config.account);
-      const matchingOverride = override && override.tilori === this.config.endpoint ? override.endpoint : undefined;
-      marketUrl = new URL(resolveMarketEndpoint(this.config.endpoint, matchingOverride));
+      const marketEndpoint = readAccountMarketEndpoint(ref);
+      marketUrl = marketEndpoint ? new URL(marketEndpoint) : null;
     }
     return {
       url: new URL(this.config.endpoint),
