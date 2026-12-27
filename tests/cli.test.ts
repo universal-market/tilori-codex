@@ -1,12 +1,13 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { completeClaim, promptAndSaveKey, registerAgent } from "../src/auth";
 import { parseArgs, resolveCliEndpoint, runCli } from "../src/cli";
 import { desktopTarget, parseQueuedSubmissionOutput, queueDesktopMessage } from "../src/desktop";
-import { controlConnection, WakesRunner } from "../src/wakes";
+import { controlConnection, sendControl, WakesRunner } from "../src/wakes";
 import { renderLaunchAgent, renderServiceUnit } from "../src/service";
 import { PRODUCTION_MARKET_ENDPOINT } from "../src/remote";
-import { ensureAccount, hasKey, isMarketDisabled, readMarketOverride, writeConnection, writeKey } from "../src/store";
+import { ensureAccount, hasKey, isMarketDisabled, readMarketOverride, writeConnection, writeKey, writeNotificationOwner } from "../src/store";
 import { startMockMcpServer } from "./mock-mcp";
 
 let tmpDir: string;
@@ -450,4 +451,88 @@ test("CLI auth --no-market disables Market, re-auth preserves it with notice, co
   }, { skipVerification: true, skipControlServer: true });
   cleanups.push(() => prodRunner.close());
   expect(prodRunner.resolveCredentials().marketUrl?.toString()).toBe(PRODUCTION_MARKET_ENDPOINT);
+});
+
+test("start --no-market and attach --no-market do not write disabled setting when refused before the run starts", async () => {
+  const endpoint = "http://127.0.0.1:9321/mcp/tilori/v1";
+  const key = "tlr_refused_nomarket_key_123456";
+  const threadId = "01a1ff9e-f8d5-7a41-9790-7e84607d12f0";
+  const acc = ensureAccount(endpoint, "alice");
+  writeKey(acc, key);
+
+  const ownerCfg = {
+    version: 2 as const,
+    name: "owner-conn",
+    mode: "cli" as const,
+    agent: "alice",
+    endpoint,
+    account: acc.account,
+    threadId,
+    cwd: tmpDir,
+  };
+  writeConnection(ownerCfg);
+  writeNotificationOwner(acc.account, ownerCfg.name);
+
+  const ownerRunner = new WakesRunner(ownerCfg, {
+    skipVerification: true,
+    runWakesFn: async ({ signal }) => new Promise<void>(resolve => {
+      if (!signal || signal.aborted) resolve();
+      else signal.addEventListener("abort", () => resolve(), { once: true });
+    }),
+  });
+  const ac = new AbortController();
+  const runTask = ownerRunner.run(ac.signal);
+  cleanups.push(async () => {
+    ac.abort();
+    await runTask;
+  });
+
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline) {
+    try {
+      await sendControl(ownerCfg.name, { command: "status" }, 300);
+      break;
+    } catch {}
+    await Bun.sleep(20);
+  }
+
+  const fakeCodex = join(tmpDir, "fake-codex");
+  writeFileSync(fakeCodex, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+
+  // Competing start --no-market is refused by assertNoCompetingOwner and must NOT disable Market
+  await expect(runCli([
+    "start",
+    "--connection", "competing-cli",
+    "--agent", "alice",
+    "--url", endpoint,
+    "--codex", fakeCodex,
+    "--cwd", tmpDir,
+    "--no-market",
+  ])).rejects.toThrow("already has an active listener");
+  expect(isMarketDisabled(acc.account, endpoint)).toBe(false);
+
+  // Re-running start --no-market on the already-running connection returns ALREADY_RUNNING and must NOT disable Market
+  const already: any = await runCli([
+    "start",
+    "--connection", ownerCfg.name,
+    "--agent", "alice",
+    "--url", endpoint,
+    "--codex", fakeCodex,
+    "--cwd", tmpDir,
+    "--no-market",
+  ]);
+  expect(already.state).toBe("ALREADY_RUNNING");
+  expect(isMarketDisabled(acc.account, endpoint)).toBe(false);
+
+  // Competing attach --no-market is refused (preflight or assertNoCompetingOwner) and must NOT disable Market
+  await expect(runCli([
+    "attach",
+    "--connection", "competing-attach",
+    "--thread", threadId,
+    "--agent", "alice",
+    "--url", endpoint,
+    "--socket", join(tmpDir, "missing.sock"),
+    "--no-market",
+  ])).rejects.toThrow();
+  expect(isMarketDisabled(acc.account, endpoint)).toBe(false);
 });

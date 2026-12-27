@@ -94,20 +94,35 @@ export async function isUnixSocketAlive(sockPath: string, timeoutMs = 1500): Pro
   });
 }
 
+async function isOwnerListenerActive(connName: string): Promise<boolean> {
+  try {
+    await sendControl(connName, { command: "status" }, 1500);
+    return true;
+  } catch {}
+  if (await isUnixSocketAlive(legacyControlSocketPath(connName), 1500)) {
+    return true;
+  }
+  if (isServiceActive(connName)) {
+    return true;
+  }
+  return false;
+}
+
+export async function runningListenerForAccount(
+  accountId: string,
+): Promise<{ connection: string; mode?: ConnectionConfig["mode"]; threadId?: string } | undefined> {
+  const owner = readNotificationOwner(accountId);
+  if (!owner) return undefined;
+  if (!(await isOwnerListenerActive(owner))) return undefined;
+  let cfg: ConnectionConfig | undefined;
+  try { cfg = readConnection(owner); } catch {}
+  return { connection: owner, mode: cfg?.mode, threadId: cfg?.threadId };
+}
+
 export async function assertNoCompetingOwner(accountId: string, connName: string, handle: string): Promise<void> {
   const existingOwner = readNotificationOwner(accountId);
   if (!existingOwner || existingOwner === connName) return;
-  let active = false;
-  try {
-    await sendControl(existingOwner, { command: "status" }, 1500);
-    active = true;
-  } catch {}
-  if (!active && await isUnixSocketAlive(legacyControlSocketPath(existingOwner), 1500)) {
-    active = true;
-  }
-  if (!active && isServiceActive(existingOwner)) {
-    active = true;
-  }
+  const active = await isOwnerListenerActive(existingOwner);
   requireThat(!active, "LISTENER_ALREADY_OWNED",
     `Agent "${handle}" already has an active listener ("${existingOwner}"). Disconnect it first.`);
 }
@@ -320,6 +335,7 @@ export class WakesRunner {
   private readonly skipVerification: boolean;
   private readonly tiloriConfig?: TiloriConfig;
   private readonly marketUrl?: URL | null;
+  private resolvedMarketUrl?: URL | null;
   private readonly routerCheckMs?: number;
   private readonly verifyPollMs: number;
   private readonly runWakesFn: typeof runWakes;
@@ -421,8 +437,9 @@ export class WakesRunner {
       holdReason = injectorHold.reason;
       holdSince = injectorHold.since;
     }
-    const marketEndpoint = this.marketUrl !== undefined
-      ? (this.marketUrl ? this.marketUrl.toString() : null)
+    const effectiveMarketUrl = this.resolvedMarketUrl !== undefined ? this.resolvedMarketUrl : this.marketUrl;
+    const marketEndpoint = effectiveMarketUrl !== undefined
+      ? (effectiveMarketUrl ? effectiveMarketUrl.toString() : null)
       : readAccountMarketEndpoint({
         endpoint: this.config.endpoint,
         account: this.config.account,
@@ -542,6 +559,7 @@ export class WakesRunner {
 
       const config = this.tiloriConfig ?? loadConfig();
       const credentials = this.resolveCredentials();
+      this.resolvedMarketUrl = credentials.marketUrl;
       const logger = (msg: string) => {
         if (msg.startsWith("attached to router for ")) this.routerMode = "attached";
         else if (msg.startsWith("watching Tilori directly for ")) this.routerMode = "direct";

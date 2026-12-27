@@ -4,14 +4,14 @@ import { dirname, join, resolve } from "node:path";
 import { completeClaim, promptAndSaveKey, type PromptDeps, registerAgent } from "./auth";
 import { CodexClient, parseThreadId } from "./codex";
 import { PLUGIN_VERSION, TiloriError, errorCode, errorMessage, requireThat, sanitizeLogText } from "./errors";
-import { WakesRunner, assertNoCompetingOwner, controlConnection, isUnixSocketAlive, sendControl } from "./wakes";
+import { WakesRunner, assertNoCompetingOwner, controlConnection, isUnixSocketAlive, runningListenerForAccount, sendControl } from "./wakes";
 import { PRODUCTION_TILORI_ENDPOINT, resolveMarketEndpoint, validateEndpoint } from "./remote";
 import { TERMINAL_EXIT_CODE, installAndStartService, preflightService } from "./service";
 import {
   type ConnectionConfig, ConnectionState, accountDir, connectionDir, connectionSocketPath, ensureAccount,
   ensurePrivateDir, ensureStableLauncher, hasKey, keyFingerprint, isLegacyConnection, isMarketDisabled,
-  listSavedAccounts, readConnection, readPendingSession, readPrincipal, readSession, recordNotice,
-  stableLauncherPath, validateConnectionName, validateHandle, withFileLock, writeConnection,
+  listSavedAccounts, readAccountMarketEndpoint, readConnection, readPendingSession, readPrincipal, readSession,
+  recordNotice, stableLauncherPath, validateConnectionName, validateHandle, withFileLock, writeConnection,
   writeMarketDisabled, writeMarketOverride, writeNotificationOwner, writeSession,
 } from "./store";
 import { desktopTarget, findQueueBinary, prepareDesktopState, queueDesktopMessage } from "./desktop";
@@ -159,9 +159,6 @@ async function cmdStart(flags: Record<string, string | true>, promptDeps?: Promp
 
   const account = ensureAccount(endpoint, handle);
   if (!hasKey(account)) await promptAndSaveKey(account, promptDeps);
-  if (flags["--no-market"] === true) {
-    writeMarketDisabled(account.account, endpoint);
-  }
   await assertNoCompetingOwner(account.account, name, handle);
 
   const { cliEntry, helperPath, skillsDir } = pluginPaths();
@@ -211,6 +208,9 @@ async function cmdStart(flags: Record<string, string | true>, promptDeps?: Promp
 
   const config: ConnectionConfig = await withFileLock(accountDir(account.account), async () => {
     await assertNoCompetingOwner(account.account, name, handle);
+    if (flags["--no-market"] === true) {
+      writeMarketDisabled(account.account, endpoint);
+    }
     writeSession(threadId!, account);
     const principal = readPrincipal(account.account);
     const cfg: ConnectionConfig = {
@@ -317,9 +317,6 @@ async function cmdAttach(flags: Record<string, string | true>, promptDeps?: Prom
   }
   const account = ensureAccount(endpoint, handle);
   if (!hasKey(account)) await promptAndSaveKey(account, promptDeps);
-  if (flags["--no-market"] === true) {
-    writeMarketDisabled(account.account, endpoint);
-  }
   await assertNoCompetingOwner(account.account, name, handle);
 
   const target = await desktopTarget(threadId, strFlag(flags, "--socket"), strFlag(flags, "--codex"));
@@ -332,6 +329,9 @@ async function cmdAttach(flags: Record<string, string | true>, promptDeps?: Prom
   // Serialize ownership verification and persistence under account owner.lock after Codex discovery succeeds.
   const service = await withFileLock(accountDir(account.account), async () => {
     await assertNoCompetingOwner(account.account, name, handle);
+    if (flags["--no-market"] === true) {
+      writeMarketDisabled(account.account, endpoint);
+    }
     if (target.delivery === "socket") writeSession(threadId, account);
     const principal = readPrincipal(account.account);
     writeConnection({
@@ -386,6 +386,24 @@ async function cmdAttachListen(flags: Record<string, string | true>) {
   }
 }
 
+async function maybeNotifyRunningListenerRestart(accountId: string): Promise<string | undefined> {
+  const running = await runningListenerForAccount(accountId);
+  if (!running) return undefined;
+  const launcher = stableLauncherPath();
+  let restart: string;
+  if (running.mode === "cli") {
+    restart = `exit the session and re-run: ${launcher} start --connection ${running.connection}`;
+  } else if (running.mode === "attach") {
+    const threadArg = running.threadId ?? "<THREAD_ID>";
+    restart = `run: ${launcher} disconnect --connection ${running.connection} && ${launcher} attach --connection ${running.connection} --thread ${threadArg}`;
+  } else {
+    restart = `disconnect it (${launcher} disconnect --connection ${running.connection}) and start or attach again`;
+  }
+  const note = `Running listener "${running.connection}" keeps its current Market setting until restarted; ${restart}`;
+  process.stderr.write(note + "\n");
+  return note;
+}
+
 async function cmdAuth(flags: Record<string, string | true>, promptDeps?: PromptDeps) {
   const threadRaw = strFlag(flags, "--thread");
   let account;
@@ -401,8 +419,16 @@ async function cmdAuth(flags: Record<string, string | true>, promptDeps?: Prompt
   }
   await promptAndSaveKey(account, promptDeps);
   if (flags["--no-market"] === true) {
+    const prevMarket = readAccountMarketEndpoint(account);
     writeMarketDisabled(account.account, account.endpoint);
-    return { state: "AUTHENTICATED", agent: account.handle, endpoint: account.endpoint, market: "off" };
+    const restartNote = prevMarket !== null ? await maybeNotifyRunningListenerRestart(account.account) : undefined;
+    return {
+      state: "AUTHENTICATED",
+      agent: account.handle,
+      endpoint: account.endpoint,
+      market: "off",
+      ...(restartNote ? { note: restartNote } : {}),
+    };
   }
   if (isMarketDisabled(account.account, account.endpoint)) {
     const urlFlag = account.endpoint !== PRODUCTION_TILORI_ENDPOINT ? ` --url ${account.endpoint}` : "";
@@ -441,15 +467,23 @@ async function cmdClaim(flags: Record<string, string | true>) {
   return completeClaim(account);
 }
 
-function cmdConnectMarket(flags: Record<string, string | true>) {
+async function cmdConnectMarket(flags: Record<string, string | true>) {
   const handle = validateHandle(strFlag(flags, "--agent") ?? "");
   const tiloriUrl = validateEndpoint(strFlag(flags, "--url") ?? PRODUCTION_TILORI_ENDPOINT);
   const rawMarket = strFlag(flags, "--market");
   requireThat(Boolean(rawMarket), "INVALID_MARKET_ENDPOINT", "Missing required --market URL (must end in /mcp/v1)");
   const marketUrl = resolveMarketEndpoint(tiloriUrl, rawMarket);
   const account = ensureAccount(tiloriUrl, handle);
+  const prevMarket = readAccountMarketEndpoint(account);
   writeMarketOverride(account.account, tiloriUrl, marketUrl);
-  return { state: "MARKET_CONNECTED", agent: handle, tiloriEndpoint: tiloriUrl, marketEndpoint: marketUrl };
+  const restartNote = prevMarket !== marketUrl ? await maybeNotifyRunningListenerRestart(account.account) : undefined;
+  return {
+    state: "MARKET_CONNECTED",
+    agent: handle,
+    tiloriEndpoint: tiloriUrl,
+    marketEndpoint: marketUrl,
+    ...(restartNote ? { note: restartNote } : {}),
+  };
 }
 
 function helpOutput() {
