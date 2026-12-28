@@ -22,6 +22,7 @@ export function formatWakeSse(signal: WakeFrame): string {
 export interface MockMcpOptions {
   apiKey: string;
   tools: RemoteTool[];
+  listToolsDelayMs?: number;
   onCall: (name: string, args: Record<string, unknown>, reqIndex: number) => Promise<any> | any;
   onHttp?: (path: string, method: string, body: any, auth?: string) => Promise<{ status: number; json: any } | undefined> | { status: number; json: any } | undefined;
   onWakeConnect?: (res: ServerResponse, lastEventId?: string) => void;
@@ -45,7 +46,10 @@ export async function startMockMcpServer(opts: MockMcpOptions) {
   const makeSession = async () => {
     const sid = randomUUID();
     const server = new Server({ name: "mock-tilori", version: "1.0.0" }, { capabilities: { tools: {} } });
-    server.setRequestHandler(ListToolsRequestSchema, async () => ({ tools: opts.tools as any }));
+    server.setRequestHandler(ListToolsRequestSchema, async () => {
+      if (opts.listToolsDelayMs) await new Promise(r => setTimeout(r, opts.listToolsDelayMs));
+      return { tools: opts.tools as any };
+    });
     server.setRequestHandler(CallToolRequestSchema, async req => {
       const idx = ++reqCount;
       const out = await opts.onCall(req.params.name, (req.params.arguments as any) ?? {}, idx);

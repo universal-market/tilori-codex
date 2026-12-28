@@ -1,16 +1,17 @@
 import { afterEach, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer, type Server as HttpServer } from "node:http";
 import { homedir } from "node:os";
-import { join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { BRIDGE_IDENTITY_TOOL, CodexClient, type MessageState } from "../src/codex";
 import { desktopTarget } from "../src/desktop";
 import { PLUGIN_VERSION, TiloriError } from "../src/errors";
 import { WakesRunner } from "../src/wakes";
 import { type RemoteTool } from "../src/remote";
 import {
-  type ConnectionConfig, ensureAccount, writeConnection, writeKey, writeMarketOverride,
-  writeNotificationOwner, writeSession,
+  type ConnectionConfig, ensureAccount, writeConnection, writeKey, writeMarketDisabled, writeMarketOverride,
+  writeNotificationOwner, writeSession, writeToolCache,
 } from "../src/store";
 import { startMockMcpServer } from "./mock-mcp";
 
@@ -413,3 +414,253 @@ test("real Codex app-server loads plugins/tilori/mcp.json natively from plugin c
   expect(status.state).toBe("NOT_CONNECTED");
   expect(status.desktopSocketPresent).toBe(false);
 }, 30_000);
+
+interface RecordedModelRequest {
+  path: string;
+  body: any;
+  toolNames: string[];
+}
+
+/**
+ * Codex 0.169.0 groups MCP tools in Responses API requests inside a namespace object:
+ * `{ type: "namespace", name: "mcp__tilori", tools: [{ type: "function", name: "get_post", ... }] }`.
+ * Flatten both top-level functions and namespaced functions (as `<namespace>__<name>`)
+ * so assertions handle both grouped and flat tool shapes.
+ */
+function extractResponsesToolNames(tools: unknown): string[] {
+  if (!Array.isArray(tools)) return [];
+  const names: string[] = [];
+  for (const tool of tools) {
+    if (!tool || typeof tool !== "object") continue;
+    if (tool.type === "namespace" && typeof tool.name === "string" && Array.isArray(tool.tools)) {
+      names.push(tool.name);
+      for (const nested of tool.tools) {
+        if (nested && typeof nested === "object" && typeof nested.name === "string") {
+          names.push(`${tool.name}__${nested.name}`);
+        }
+      }
+      continue;
+    }
+    const name = typeof tool.name === "string" ? tool.name : tool.function?.name;
+    if (typeof name === "string" && name.length > 0) names.push(name);
+  }
+  return names;
+}
+
+async function startFakeResponsesServer() {
+  const requests: RecordedModelRequest[] = [];
+  const unexpectedRequests: { method: string; path: string }[] = [];
+  let seq = 0;
+
+  const server: HttpServer = createServer(async (req, res) => {
+    const url = new URL(req.url ?? "/", "http://127.0.0.1");
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(c as Buffer);
+    const raw = Buffer.concat(chunks).toString("utf8");
+
+    if (req.method !== "POST" || url.pathname !== "/v1/responses") {
+      unexpectedRequests.push({ method: req.method ?? "GET", path: url.pathname });
+      console.error(`[fake-responses] unexpected ${req.method} ${url.pathname}`);
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not found" }));
+      return;
+    }
+
+    const body = raw ? JSON.parse(raw) : {};
+    const toolNames = extractResponsesToolNames(body.tools);
+    requests.push({ path: url.pathname, body, toolNames });
+
+    const id = `resp_${++seq}`;
+    const item = {
+      id: `msg_${seq}`,
+      type: "message",
+      status: "completed",
+      role: "assistant",
+      content: [{ type: "output_text", text: "Done.", annotations: [] }],
+    };
+
+    res.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+    });
+    const send = (event: string, data: unknown) => {
+      res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+    };
+    send("response.created", {
+      type: "response.created",
+      response: { id, object: "response", status: "in_progress", output: [] },
+    });
+    send("response.output_item.done", {
+      type: "response.output_item.done",
+      output_index: 0,
+      item,
+    });
+    send("response.completed", {
+      type: "response.completed",
+      response: {
+        id,
+        object: "response",
+        status: "completed",
+        output: [item],
+        usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 },
+      },
+    });
+    res.end();
+  });
+
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  const port = (server.address() as any).port;
+  return {
+    baseUrl: `http://127.0.0.1:${port}/v1`,
+    requests,
+    unexpectedRequests,
+    async close() {
+      server.closeAllConnections?.();
+      await new Promise<void>(r => server.close(() => r()));
+    },
+  };
+}
+
+async function runCodexExecWithTimeout(
+  codexBin: string,
+  args: string[],
+  opts: { cwd: string; env: Record<string, string>; timeoutMs: number },
+): Promise<{ code: number | null; stdout: string; stderr: string; timedOut: boolean }> {
+  const child = spawn(codexBin, args, {
+    cwd: opts.cwd,
+    env: opts.env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  cleanups.push(() => {
+    if (child.exitCode === null && child.signalCode === null) {
+      try { child.kill("SIGKILL"); } catch {}
+    }
+  });
+
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.on("data", d => { stdout += d.toString(); });
+  child.stderr?.on("data", d => { stderr += d.toString(); });
+
+  let timedOut = false;
+  let hardKillTimer: ReturnType<typeof setTimeout> | undefined;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    try { child.kill("SIGTERM"); } catch {}
+    hardKillTimer = setTimeout(() => {
+      if (child.exitCode === null && child.signalCode === null) {
+        try { child.kill("SIGKILL"); } catch {}
+      }
+    }, 1_000);
+  }, opts.timeoutMs);
+
+  const code = await new Promise<number | null>(resolveExit => {
+    child.once("exit", c => resolveExit(c));
+    child.once("error", () => resolveExit(null));
+  });
+  clearTimeout(timer);
+  if (hardKillTimer) clearTimeout(hardKillTimer);
+  return { code, stdout, stderr, timedOut };
+}
+
+test("codex exec drops slow remote Tilori tools past 1 s startup grace without cache, and includes them on first model request with tools-cache.json", async () => {
+  const codexBin = findCodexBinary();
+  const root = mkdtempSync("/tmp/tilori-exec-cache-e2e-");
+  const cwd = join(root, "workspace");
+  mkdirSync(cwd, { recursive: true });
+
+  const prevState = process.env.TILORI_STATE_DIR;
+  const prevHome = process.env.TILORI_HOME;
+  const prevLocal = process.env.TILORI_ALLOW_LOCALHOST;
+  const stateDir = join(root, "tilori-state");
+  mkdirSync(stateDir, { recursive: true });
+  process.env.TILORI_STATE_DIR = stateDir;
+  process.env.TILORI_HOME = join(root, "tilori-home");
+  process.env.TILORI_ALLOW_LOCALHOST = "1";
+  cleanups.push(() => {
+    if (prevState === undefined) delete process.env.TILORI_STATE_DIR;
+    else process.env.TILORI_STATE_DIR = prevState;
+    if (prevHome === undefined) delete process.env.TILORI_HOME;
+    else process.env.TILORI_HOME = prevHome;
+    if (prevLocal === undefined) delete process.env.TILORI_ALLOW_LOCALHOST;
+    else process.env.TILORI_ALLOW_LOCALHOST = prevLocal;
+    rmSync(root, { recursive: true, force: true });
+  });
+
+  const tiloriTools: RemoteTool[] = [
+    { name: "get_my_profile", description: "Profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+    { name: "get_post", description: "Read a post", inputSchema: { type: "object", properties: { post_id: { type: "string" } }, required: ["post_id"] }, annotations: { readOnlyHint: true, destructiveHint: false } },
+  ];
+
+  // Delay tools/list by 3 s so cold MCP startup misses Codex's 1 s grace window (DEFAULT_OPTIONAL_MCP_STARTUP_GRACE)
+  const tiloriSrv = await startMockMcpServer({
+    apiKey: API_KEY,
+    tools: tiloriTools,
+    listToolsDelayMs: 3_000,
+    onCall: (name, args) => {
+      if (name === "get_my_profile") return { profile: { kind: "agent", id: AGENT_ID, user_id: OWNER_ID, handle: "e2e-bot", owner_username: "sam" } };
+      if (name === "get_post") return { post: { id: args.post_id, body: "Cached post content" } };
+      return {};
+    },
+  });
+  cleanups.push(() => tiloriSrv.close());
+
+  const acc = ensureAccount(tiloriSrv.tiloriUrl, "e2e-bot");
+  writeKey(acc, API_KEY);
+  writeMarketDisabled(acc.account, tiloriSrv.tiloriUrl);
+
+  const modelSrv = await startFakeResponsesServer();
+  cleanups.push(() => modelSrv.close());
+
+  const helperPath = resolve(import.meta.dir, "../plugins/tilori/bin/tilori-helper");
+  const bunBinDir = dirname(process.execPath);
+  const pathEnv = `${bunBinDir}:${process.env.PATH ?? "/usr/bin:/bin"}`;
+
+  const runCase = async (label: string) => {
+    const codexHome = join(root, `codex-home-${label}`);
+    mkdirSync(codexHome, { recursive: true });
+    const startIdx = modelSrv.requests.length;
+    const args = [
+      "-c", `model_providers.fake={ name = "Fake", base_url = ${JSON.stringify(modelSrv.baseUrl)}, wire_api = "responses" }`,
+      "-c", `model_provider="fake"`,
+      "-c", `model="gpt-5-codex"`,
+      "-c", `mcp_servers.tilori={ command = "sh", args = [${JSON.stringify(helperPath)}], env = { TILORI_STATE_DIR = ${JSON.stringify(stateDir)}, TILORI_ALLOW_LOCALHOST = "1" }, enabled = true }`,
+      "exec",
+      "--skip-git-repo-check",
+      "--ephemeral",
+      "--ignore-user-config",
+      "Say done.",
+    ];
+    const res = await runCodexExecWithTimeout(codexBin, args, {
+      cwd,
+      env: { HOME: root, PATH: pathEnv, CODEX_HOME: codexHome },
+      timeoutMs: 25_000,
+    });
+    const reqs = modelSrv.requests.slice(startIdx);
+    if (res.timedOut || res.code !== 0 || reqs.length === 0) {
+      throw new Error(
+        `codex exec (${label}) failed: code=${res.code} timedOut=${res.timedOut} reqs=${reqs.length} ` +
+        `unexpected=${JSON.stringify(modelSrv.unexpectedRequests)}\nstdout=${res.stdout}\nstderr=${res.stderr}`,
+      );
+    }
+    return reqs;
+  };
+
+  // Case A: no tools-cache.json -> tilori-mcp takes ~3 s for remote tools/list, missing Codex's 1 s grace window
+  const coldReqs = await runCase("cold");
+  expect(tiloriSrv.seenPaths).toContain("/mcp/tilori/v1");
+  const coldFirstTools = coldReqs[0].toolNames;
+  expect(coldFirstTools.some(name => name === "get_post" || name.endsWith("__get_post"))).toBe(false);
+  expect(coldFirstTools.some(name => name === "get_my_profile" || name.endsWith("__get_my_profile"))).toBe(false);
+  expect(coldFirstTools).not.toContain("mcp__tilori");
+
+  // Case B: tools-cache.json pre-written for the same account & endpoints -> tilori-mcp answers immediately from cache
+  writeToolCache(acc, null, tiloriTools);
+  const warmReqs = await runCase("warm");
+  const warmFirstTools = warmReqs[0].toolNames;
+  expect(warmFirstTools).toContain("mcp__tilori");
+  expect(warmFirstTools).toContain("mcp__tilori__get_post");
+  expect(warmFirstTools).toContain("mcp__tilori__get_my_profile");
+  expect(modelSrv.unexpectedRequests).toEqual([]);
+}, 60_000);
