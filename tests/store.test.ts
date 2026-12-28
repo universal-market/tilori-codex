@@ -5,8 +5,9 @@ import { join } from "node:path";
 import {
   ConnectionState, accountDir, accountId, acquireFileLock, connectionDir, connectionSocketPath, ensureAccount,
   ensurePrivateDir, ensureStableLauncher, hasKey, isLegacyConnection, isMarketDisabled, keyPath,
-  listSavedAccounts, readAccountMarketEndpoint, readKey, readMarketOverride, readSession, recordNotice,
-  writeKey, writeMarketDisabled, writeMarketOverride, writeSession,
+  listSavedAccounts, readAccountMarketEndpoint, readKey, readMarketOverride, readSession, readToolCache,
+  recordNotice, sanitizeCachedTool, toolCachePath, writeKey, writeMarketDisabled, writeMarketOverride,
+  writeSession, writeToolCache,
 } from "../src/store";
 
 let tmpDir: string;
@@ -244,4 +245,65 @@ test("market override and disabled flag persistence in store", () => {
   writeMarketOverride(acc.account, custom, "https://market.example/mcp/v1");
   expect(isMarketDisabled(acc.account, custom)).toBe(false);
   expect(readAccountMarketEndpoint(acc)).toBe("https://market.example/mcp/v1");
+});
+
+test("cached tool metadata limits cap description/title at 4096 chars, strip unsafe control/bidi chars, cap at 200 tools, and refuse >256 KiB writes", () => {
+  const endpoint = "https://tilori.ai/mcp/tilori/v1";
+  const acc = ensureAccount(endpoint, "limits-bot");
+
+  // 1) description and annotations.title capped at 4096, preserving \n and \t while stripping C0/C1 & bidi overrides
+  const rawDesc = "a\x00b\x07c\td\ne\rf\x1b[31mg\x7fh\x80i\x9fj\u200ek\u200fl\u202am\u202en\u2066o\u2069" + "x".repeat(5000);
+  const rawTitle = "T\x01i\tt\nl\re\x1b\u200e\u200f\u202e!" + "y".repeat(5000);
+  const cleaned = sanitizeCachedTool({
+    name: "get_post",
+    description: rawDesc,
+    inputSchema: { type: "object", properties: {} },
+    annotations: { readOnlyHint: true, title: rawTitle },
+  });
+  expect(cleaned).toBeDefined();
+  expect(cleaned!.description!.length).toBe(4096);
+  expect(cleaned!.description!.startsWith("abc\td\nef[31mghijklmno")).toBe(true);
+  expect(cleaned!.description!.includes("\u200e")).toBe(false);
+  expect(cleaned!.description!.includes("\u200f")).toBe(false);
+  expect(cleaned!.annotations!.title!.length).toBe(4096);
+  expect(cleaned!.annotations!.title!.startsWith("Ti\tt\nle!")).toBe(true);
+  expect(cleaned!.annotations!.title!.includes("\r")).toBe(false);
+  expect(cleaned!.annotations!.title!.includes("\x01")).toBe(false);
+  expect(cleaned!.annotations!.title!.includes("\u200e")).toBe(false);
+  expect(cleaned!.annotations!.title!.includes("\u200f")).toBe(false);
+  expect(cleaned!.annotations!.title!.includes("\u202e")).toBe(false);
+
+  // 2) Tool count capped at 200 on both writeToolCache and readToolCache
+  const manyTools = Array.from({ length: 250 }, (_, i) => ({
+    name: `tool_${i}`,
+    description: `Desc ${i}`,
+    inputSchema: { type: "object", properties: {} },
+  }));
+  writeToolCache(acc, null, manyTools, 12345);
+  const written = readToolCache(acc, null);
+  expect(written?.tools).toHaveLength(200);
+  expect(written?.tools[0].name).toBe("tool_0");
+  expect(written?.tools[199].name).toBe("tool_199");
+
+  // Also verify readToolCache caps at 200 even if a file on disk has >200 entries
+  writeFileSync(toolCachePath(acc.account), JSON.stringify({
+    version: 1,
+    tiloriEndpoint: endpoint,
+    marketEndpoint: "off",
+    fetchedAt: 12345,
+    tools: manyTools,
+  }), { mode: 0o600 });
+  expect(readToolCache(acc, null)?.tools).toHaveLength(200);
+
+  // 3) Cache > 256 KiB is refused and keeps the old cache intact
+  writeToolCache(acc, null, [{ name: "get_post", description: "keep me", inputSchema: { type: "object", properties: {} } }], 999);
+  const hugeTools = Array.from({ length: 100 }, (_, i) => ({
+    name: `huge_${i}`,
+    description: "z".repeat(4000),
+    inputSchema: { type: "object", properties: {} },
+  }));
+  expect(() => writeToolCache(acc, null, hugeTools, 2000)).toThrow("256 KiB");
+  const kept = readToolCache(acc, null);
+  expect(kept?.fetchedAt).toBe(999);
+  expect(kept?.tools.map(t => t.name)).toEqual(["get_post"]);
 });
