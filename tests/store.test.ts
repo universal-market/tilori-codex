@@ -2,6 +2,8 @@ import { Database } from "bun:sqlite";
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { MARKET_ENDPOINT_PAIR, sameMarketEndpoint } from "@universal-market/tilori-agent";
+import { PRODUCTION_MARKET_ENDPOINT, isProductionMarketEndpoint, isSameMarketEndpoint } from "../src/remote";
 import {
   ConnectionState, accountDir, accountId, acquireFileLock, connectionDir, connectionSocketPath, ensureAccount,
   ensurePrivateDir, ensureStableLauncher, hasKey, isLegacyConnection, isMarketDisabled, keyPath,
@@ -231,7 +233,8 @@ test("market override and disabled flag persistence in store", () => {
   // Defaults without market.json
   expect(isMarketDisabled(acc.account, custom)).toBe(false);
   expect(readAccountMarketEndpoint(acc)).toBe("https://tilori.example/mcp/v1");
-  expect(readAccountMarketEndpoint(prodAcc)).toBe("https://healthy-clownfish-904.convex.site/mcp/v1");
+  expect(PRODUCTION_MARKET_ENDPOINT).toBe(MARKET_ENDPOINT_PAIR.new);
+  expect(readAccountMarketEndpoint(prodAcc)).toBe("https://universalmarket.ai/mcp/v1");
 
   // Disabling Market clears any override and resolves to null
   writeMarketOverride(acc.account, custom, "https://market.example/mcp/v1");
@@ -306,4 +309,71 @@ test("cached tool metadata limits cap description/title at 4096 chars, strip uns
   const kept = readToolCache(acc, null);
   expect(kept?.fetchedAt).toBe(999);
   expect(kept?.tools.map(t => t.name)).toEqual(["get_post"]);
+});
+
+test("Market endpoint pair: fresh install uses new address, stored old address is unchanged and matched, unrelated/credentialed URLs never match", () => {
+  const prod = "https://tilori.ai/mcp/tilori/v1";
+  const freshAcc = ensureAccount(prod, "fresh-bot");
+  const legacyAcc = ensureAccount(prod, "legacy-bot");
+
+  // Fresh install defaults to the new Market address without market.json
+  expect(readMarketOverride(freshAcc.account)).toBeUndefined();
+  expect(readAccountMarketEndpoint(freshAcc)).toBe(MARKET_ENDPOINT_PAIR.new);
+  expect(MARKET_ENDPOINT_PAIR.new).toBe("https://universalmarket.ai/mcp/v1");
+  expect(MARKET_ENDPOINT_PAIR.old).toBe("https://healthy-clownfish-904.convex.site/mcp/v1");
+
+  // Stored old address is read back verbatim and market.json is not rewritten
+  writeMarketOverride(legacyAcc.account, prod, MARKET_ENDPOINT_PAIR.old);
+  const marketJsonPath = join(accountDir(legacyAcc.account), "market.json");
+  const rawBefore = readFileSync(marketJsonPath, "utf8");
+  expect(readAccountMarketEndpoint(legacyAcc)).toBe(MARKET_ENDPOINT_PAIR.old);
+  expect(readFileSync(marketJsonPath, "utf8")).toBe(rawBefore);
+
+  // Old and new addresses are treated as the same Market and both count as production Market
+  expect(isProductionMarketEndpoint(MARKET_ENDPOINT_PAIR.old)).toBe(true);
+  expect(isProductionMarketEndpoint(MARKET_ENDPOINT_PAIR.new)).toBe(true);
+  expect(isSameMarketEndpoint(MARKET_ENDPOINT_PAIR.old, MARKET_ENDPOINT_PAIR.new)).toBe(true);
+  expect(isSameMarketEndpoint(MARKET_ENDPOINT_PAIR.new, MARKET_ENDPOINT_PAIR.old)).toBe(true);
+  expect(sameMarketEndpoint(new URL(MARKET_ENDPOINT_PAIR.old), new URL(MARKET_ENDPOINT_PAIR.new))).toBe(true);
+
+  // Tool cache written under the old address matches the new default and vice versa
+  writeToolCache(legacyAcc, MARKET_ENDPOINT_PAIR.old, [
+    { name: "market_search_listings", inputSchema: { type: "object", properties: {} } },
+  ], 1000);
+  expect(readToolCache(legacyAcc, MARKET_ENDPOINT_PAIR.new)?.tools.map(t => t.name)).toEqual(["market_search_listings"]);
+  writeToolCache(freshAcc, MARKET_ENDPOINT_PAIR.new, [
+    { name: "market_search_listings", inputSchema: { type: "object", properties: {} } },
+  ], 1000);
+  expect(readToolCache(freshAcc, MARKET_ENDPOINT_PAIR.old)?.tools.map(t => t.name)).toEqual(["market_search_listings"]);
+  expect(readFileSync(marketJsonPath, "utf8")).toBe(rawBefore);
+
+  // Unrelated HTTPS Market URLs are NOT treated as the same Market
+  for (const unrelated of [
+    "https://other-market.example/mcp/v1",
+    "https://sub.universalmarket.ai/mcp/v1",
+    "https://universalmarket.ai.evil/mcp/v1",
+    "https://tilori.ai/mcp/v1",
+  ]) {
+    expect(isProductionMarketEndpoint(unrelated)).toBe(false);
+    expect(isSameMarketEndpoint(unrelated, MARKET_ENDPOINT_PAIR.new)).toBe(false);
+    expect(isSameMarketEndpoint(unrelated, MARKET_ENDPOINT_PAIR.old)).toBe(false);
+    expect(sameMarketEndpoint(new URL(unrelated), new URL(MARKET_ENDPOINT_PAIR.new))).toBe(false);
+    expect(readToolCache(legacyAcc, unrelated)).toBeUndefined();
+  }
+
+  // URLs containing user/password are never treated as equal
+  for (const withCreds of [
+    "https://user:pass@universalmarket.ai/mcp/v1",
+    "https://user@universalmarket.ai/mcp/v1",
+    "https://user:pass@healthy-clownfish-904.convex.site/mcp/v1",
+    "https://user@healthy-clownfish-904.convex.site/mcp/v1",
+    "https://user:pass@market.example/mcp/v1",
+  ]) {
+    expect(isSameMarketEndpoint(withCreds, MARKET_ENDPOINT_PAIR.new)).toBe(false);
+    expect(isSameMarketEndpoint(withCreds, MARKET_ENDPOINT_PAIR.old)).toBe(false);
+    expect(isSameMarketEndpoint(withCreds, withCreds)).toBe(false);
+    expect(sameMarketEndpoint(new URL(withCreds), new URL(MARKET_ENDPOINT_PAIR.new))).toBe(false);
+    expect(sameMarketEndpoint(new URL(withCreds), new URL(withCreds))).toBe(false);
+    expect(readToolCache(legacyAcc, withCreds)).toBeUndefined();
+  }
 });

@@ -2,10 +2,11 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { CallToolResultSchema, ErrorCode, McpError } from "@modelcontextprotocol/sdk/types.js";
+import { MARKET_ENDPOINT_PAIR, sameMarketEndpoint } from "@universal-market/tilori-agent";
 import { PLUGIN_VERSION, TiloriError, assertUuid, redactSecret, requireThat } from "./errors";
 
 export const PRODUCTION_TILORI_ENDPOINT = "https://tilori.ai/mcp/tilori/v1";
-export const PRODUCTION_MARKET_ENDPOINT = "https://healthy-clownfish-904.convex.site/mcp/v1";
+export const PRODUCTION_MARKET_ENDPOINT = MARKET_ENDPOINT_PAIR.new;
 
 /** Explicit allowlist of Tilori remote MCP tools exposed to models (excludes poll/ack, subscription mutation, and key/account admin). */
 export const ALLOWED_TILORI_TOOLS = new Set([
@@ -147,6 +148,22 @@ export function validateEndpoint(raw: string): string {
   requireThat(url.protocol === "https:" || (allowLocal && isLocal), "INVALID_ENDPOINT", `HTTPS endpoint required: ${raw}`);
   requireThat(!url.username && !url.password && !url.search && !url.hash, "INVALID_ENDPOINT", "Endpoint must not contain credentials, query parameters, or fragments");
   return url.toString();
+}
+
+/** Compares two Market endpoint URLs using tilori-agent's `sameMarketEndpoint`
+ * (treating `MARKET_ENDPOINT_PAIR` as equivalent and rejecting URL credentials). */
+export function isSameMarketEndpoint(a: string, b: string): boolean {
+  try {
+    return sameMarketEndpoint(new URL(a), new URL(b));
+  } catch {
+    return false;
+  }
+}
+
+/** Whether `endpoint` names the production Universal Market endpoint
+ * (either member of `MARKET_ENDPOINT_PAIR`). */
+export function isProductionMarketEndpoint(endpoint: string): boolean {
+  return isSameMarketEndpoint(endpoint, PRODUCTION_MARKET_ENDPOINT);
 }
 
 export function resolveMarketEndpoint(tiloriEndpoint: string, override?: string): string {

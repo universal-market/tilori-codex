@@ -3,11 +3,12 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { MARKET_ENDPOINT_PAIR } from "@universal-market/tilori-agent";
 import { controlConnection } from "../src/wakes";
 import { TiloriMcpBridge, createTiloriMcpServer, parseMention } from "../src/mcp";
-import { RemoteClient, type RemoteTool } from "../src/remote";
+import { PRODUCTION_MARKET_ENDPOINT, PRODUCTION_TILORI_ENDPOINT, RemoteClient, type RemoteTool } from "../src/remote";
 import {
-  accountDir, clearMarketOverride, ensureAccount, keyFingerprint, keyPath, readToolCache,
+  accountDir, clearMarketOverride, ensureAccount, keyFingerprint, keyPath, readMarketOverride, readToolCache,
   toolCachePath, writeConnection, writeKey, writeMarketDisabled, writeMarketOverride,
   writeNotificationOwner, writeSession, writeToolCache,
 } from "../src/store";
@@ -566,6 +567,72 @@ test("tools/list returns cached remote tools with zero network calls before the 
   // Must answer immediately without touching network before returning
   expect(networkCalls).toBe(0);
   expect(listCalls).toBe(0);
+  expect(tools.map(t => t.name)).toContain("get_post");
+  expect(tools.map(t => t.name)).toContain("connect_tilori");
+  expect(tools.map(t => t.name)).not.toContain("call_remote_tool");
+});
+
+test("tools/list with valid cache answers under 500 ms without waiting for a slow 3 s server", async () => {
+  const srv = await startMockMcpServer({
+    apiKey: KEY_A,
+    tools: [
+      { name: "get_my_profile", description: "Profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+      { name: "get_post", description: "Live post", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+    ],
+    onCall: () => ({ ok: true }),
+  });
+  cleanups.push(() => srv.close());
+
+  const acc = ensureAccount(srv.tiloriUrl, "warm-slow-alice");
+  writeKey(acc, KEY_A);
+  writeMarketDisabled(acc.account, srv.tiloriUrl);
+  writeToolCache(acc, null, [
+    {
+      name: "get_post",
+      description: "Cached get post",
+      inputSchema: { type: "object", properties: { post_id: { type: "string" } } },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+  ], Date.now() - 120_000);
+
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  cleanups.push(() => {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+  });
+
+  const slowNetwork = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const body = typeof init?.body === "string" ? init.body : "";
+    if (body.includes('"tools/list"')) {
+      await new Promise<void>((resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(sig.reason ?? new Error("aborted"));
+          return;
+        }
+        const t = setTimeout(() => {
+          timers.delete(t);
+          resolve();
+        }, 3_000);
+        timers.add(t);
+        sig?.addEventListener("abort", () => {
+          clearTimeout(t);
+          timers.delete(t);
+          reject(sig.reason ?? new Error("aborted"));
+        }, { once: true });
+      });
+    }
+    return fetch(input, init);
+  }) as typeof fetch;
+
+  const bridge = new TiloriMcpBridge({ network: slowNetwork });
+  cleanups.push(() => bridge.close());
+
+  const startedAt = Date.now();
+  const tools = await bridge.listTools();
+  const elapsedMs = Date.now() - startedAt;
+
+  expect(elapsedMs).toBeLessThan(500);
   expect(tools.map(t => t.name)).toContain("get_post");
   expect(tools.map(t => t.name)).toContain("connect_tilori");
   expect(tools.map(t => t.name)).not.toContain("call_remote_tool");
@@ -1257,4 +1324,132 @@ test("prepare_tilori_registration instructions shell-quotes launcher, MCP server
   expect(remoteListCalls).toBe(callsBeforeList);
   expect(afterConnectTools.map(t => t.name)).toContain("get_post");
   expect(afterConnectTools.map(t => t.name)).not.toContain("call_remote_tool");
+});
+
+test("cold tools/list serves remote tools in memory and logs one stderr line when writeToolCache throws FILE_TOO_LARGE", async () => {
+  const oversizedSchema = {
+    type: "object",
+    properties: {
+      padding: { type: "string", description: "x".repeat(270 * 1024) },
+    },
+  };
+  let remoteListCalls = 0;
+  const srv = await startMockMcpServer({
+    apiKey: KEY_A,
+    tools: [
+      { name: "get_my_profile", description: "Profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+      { name: "get_post", description: "Oversized schema tool", inputSchema: oversizedSchema, annotations: { readOnlyHint: true, destructiveHint: false } },
+      { name: "rotate_key", description: "Blocked tool", inputSchema: { type: "object", properties: {} } },
+    ],
+    onCall: () => ({ ok: true }),
+  });
+  cleanups.push(() => srv.close());
+
+  const acc = ensureAccount(srv.tiloriUrl, "oversized-cache-bot");
+  writeKey(acc, KEY_A);
+  writeMarketDisabled(acc.account, srv.tiloriUrl);
+
+  const stderrLines: string[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array, ...args: any[]) => {
+    const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    if (text.includes("failed to write tool cache")) {
+      stderrLines.push(text);
+      return true;
+    }
+    return origWrite(chunk, ...args);
+  }) as typeof process.stderr.write;
+  cleanups.push(() => { process.stderr.write = origWrite; });
+
+  let fakeNow = 8_000_000_000;
+  const bridge = new TiloriMcpBridge({
+    now: () => fakeNow,
+    network: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      if (body.includes('"tools/list"')) remoteListCalls++;
+      return fetch(input, init);
+    }) as typeof fetch,
+  });
+  cleanups.push(() => bridge.close());
+
+  const tools = await bridge.listTools();
+  expect(tools.map(t => t.name)).toContain("get_post");
+  expect(tools.map(t => t.name)).toContain("get_my_profile");
+  expect(tools.map(t => t.name)).not.toContain("rotate_key");
+  expect(tools.map(t => t.name)).not.toContain("call_remote_tool");
+  expect(readToolCache(acc, null)).toBeUndefined();
+  expect(stderrLines.length).toBe(1);
+  expect(stderrLines[0].trim().split("\n").length).toBe(1);
+  expect(remoteListCalls).toBe(1);
+
+  // Not counted as a fetch failure for backoff: after 60 s, background refresh retries normally (not backed off to 120 s)
+  fakeNow += 60_000;
+  const warmTools = await bridge.listTools();
+  expect(warmTools.map(t => t.name)).toContain("get_post");
+  await new Promise(r => setTimeout(r, 150));
+  expect(remoteListCalls).toBe(2);
+});
+
+test("MCP bridge keeps stored old Market address unchanged and treats old/new production Market as one group", async () => {
+  const oldProdAcc = ensureAccount(PRODUCTION_TILORI_ENDPOINT, "legacy-prod");
+  writeKey(oldProdAcc, KEY_A);
+  writeMarketOverride(oldProdAcc.account, PRODUCTION_TILORI_ENDPOINT, MARKET_ENDPOINT_PAIR.old);
+
+  const newProdAcc = ensureAccount(PRODUCTION_TILORI_ENDPOINT, "fresh-prod");
+  writeKey(newProdAcc, KEY_B);
+
+  const customAccs = [1, 2, 3, 4].map(i => {
+    const acc = ensureAccount(`https://custom-${i}.example/mcp/tilori/v1`, `custom-${i}`);
+    writeKey(acc, KEY_A);
+    return acc;
+  });
+
+  const fetchedEndpoints: string[] = [];
+  const bridge = new TiloriMcpBridge({
+    remoteFactory: ep => ({
+      endpoint: ep,
+      listTools: async () => {
+        fetchedEndpoints.push(ep);
+        if (ep === MARKET_ENDPOINT_PAIR.old || ep === MARKET_ENDPOINT_PAIR.new) {
+          return [{ name: "search_listings", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }];
+        }
+        if (ep === "https://custom-4.example/mcp/tilori/v1") {
+          return [{ name: "get_post", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }];
+        }
+        return [];
+      },
+      callToolRaw: async () => ({ content: [] }),
+      getProfile: async () => ({
+        agent: AGENT_A_ID,
+        owner: OWNER_ID,
+        handle: "legacy-prod",
+        ownerUsername: "sam",
+      }),
+      close: async () => {},
+    } as any),
+  });
+  cleanups.push(() => bridge.close());
+
+  const threadOld = { threadId: "cccccccc-0000-4000-8000-000000000001" };
+  const threadNew = { threadId: "cccccccc-0000-4000-8000-000000000002" };
+  writeSession(threadOld.threadId, oldProdAcc);
+  writeSession(threadNew.threadId, newProdAcc);
+
+  // Status keeps old account on old address (without rewriting market.json) and new account on new default
+  const oldStatus = await bridge.callTool("get_tilori_connection_status", {}, threadOld);
+  expect(oldStatus.structuredContent.marketEndpoint).toBe(MARKET_ENDPOINT_PAIR.old);
+  expect(readMarketOverride(oldProdAcc.account)?.endpoint).toBe(MARKET_ENDPOINT_PAIR.old);
+
+  const newStatus = await bridge.callTool("get_tilori_connection_status", {}, threadNew);
+  expect(newStatus.structuredContent.marketEndpoint).toBe(PRODUCTION_MARKET_ENDPOINT);
+  expect(readMarketOverride(newProdAcc.account)).toBeUndefined();
+
+  // listTools groups oldProdAcc and newProdAcc together so all 4 custom endpoints still fit in the 5-group cap
+  const tools = await bridge.listTools(threadOld);
+  expect(tools.map(t => t.name)).toContain("market_search_listings");
+  expect(tools.map(t => t.name)).toContain("get_post");
+  expect(fetchedEndpoints.filter(ep => ep === MARKET_ENDPOINT_PAIR.old || ep === MARKET_ENDPOINT_PAIR.new)).toEqual([
+    MARKET_ENDPOINT_PAIR.old,
+  ]);
+  expect(customAccs).toHaveLength(4);
 });

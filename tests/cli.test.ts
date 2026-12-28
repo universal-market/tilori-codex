@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
 import { chmodSync, readFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { MARKET_ENDPOINT_PAIR } from "@universal-market/tilori-agent";
 import { completeClaim, promptAndSaveKey, registerAgent, validateClaimUrl } from "../src/auth";
 import { preloadAccountToolCache } from "../src/catalog";
 import { parseArgs, resolveCliEndpoint, runCli } from "../src/cli";
@@ -456,7 +457,26 @@ test("CLI auth --no-market disables Market, re-auth preserves it with notice, co
     threadId: "01a1ff9e-f8d5-7a41-9790-7e84607d12f2",
   }, { skipVerification: true, skipControlServer: true });
   cleanups.push(() => prodRunner.close());
+  expect(PRODUCTION_MARKET_ENDPOINT).toBe("https://universalmarket.ai/mcp/v1");
   expect(prodRunner.resolveCredentials().marketUrl?.toString()).toBe(PRODUCTION_MARKET_ENDPOINT);
+
+  // Stored old Market address keeps working unchanged for WakesRunner
+  const oldProdAcc = ensureAccount(prodUrl, "old-prod-bot");
+  writeKey(oldProdAcc, key);
+  writeMarketOverride(oldProdAcc.account, prodUrl, MARKET_ENDPOINT_PAIR.old);
+  const oldProdRunner = new WakesRunner({
+    version: 2,
+    name: "old-prod-conn",
+    mode: "cli",
+    agent: "old-prod-bot",
+    endpoint: prodUrl,
+    account: oldProdAcc.account,
+    threadId: "01a1ff9e-f8d5-7a41-9790-7e84607d12f3",
+  }, { skipVerification: true, skipControlServer: true });
+  cleanups.push(() => oldProdRunner.close());
+  expect(oldProdRunner.resolveCredentials().marketUrl?.toString()).toBe(MARKET_ENDPOINT_PAIR.old);
+  expect(oldProdRunner.status().marketEndpoint).toBe(MARKET_ENDPOINT_PAIR.old);
+  expect(readMarketOverride(oldProdAcc.account)?.endpoint).toBe(MARKET_ENDPOINT_PAIR.old);
 });
 
 test("start --no-market and attach --no-market do not write disabled setting when refused before the run starts", async () => {

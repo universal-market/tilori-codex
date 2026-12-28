@@ -9,7 +9,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { TiloriError, requireThat, sanitizeLogText } from "./errors";
-import { type RemoteTool, resolveMarketEndpoint } from "./remote";
+import { type RemoteTool, isSameMarketEndpoint, resolveMarketEndpoint } from "./remote";
 
 export interface AccountRef {
   endpoint: string;
@@ -473,7 +473,7 @@ export function toolCachePath(account: string): string {
 }
 
 const CACHED_TEXT_MAX_LEN = 4096;
-const TOOL_CACHE_MAX_TOOLS = 200;
+export const TOOL_CACHE_MAX_TOOLS = 200;
 const TOOL_CACHE_MAX_BYTES = 256 * 1024;
 
 function sanitizeCachedText(text: string): string {
@@ -521,11 +521,15 @@ export function readToolCache(
   }
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
   const rec = raw as Partial<ToolCatalogCache>;
-  const expectedMarket = marketEndpoint ?? "off";
+  if (typeof rec.marketEndpoint !== "string") return undefined;
+  const marketMatches =
+    marketEndpoint === null
+      ? rec.marketEndpoint === "off"
+      : rec.marketEndpoint !== "off" && isSameMarketEndpoint(rec.marketEndpoint, marketEndpoint);
   if (
     rec.version !== 1 ||
     rec.tiloriEndpoint !== ref.endpoint ||
-    rec.marketEndpoint !== expectedMarket ||
+    !marketMatches ||
     typeof rec.fetchedAt !== "number" ||
     !Number.isFinite(rec.fetchedAt) ||
     !Array.isArray(rec.tools)
