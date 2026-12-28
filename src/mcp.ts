@@ -14,8 +14,8 @@ import { BRIDGE_IDENTITY_TOOL, desktopSocketPath } from "./codex";
 import { PLUGIN_VERSION, TiloriError, errorCode, errorMessage, requireThat, sanitizeLogText } from "./errors";
 import { assertNoCompetingOwner, offlineHoldState, sendControl } from "./wakes";
 import {
-  PRODUCTION_TILORI_ENDPOINT, RemoteClient, type RemoteTool,
-  isAllowedRemoteTool,
+  PRODUCTION_MARKET_ENDPOINT, PRODUCTION_TILORI_ENDPOINT, RemoteClient, type RemoteTool,
+  isAllowedRemoteTool, isProductionMarketEndpoint, isSameMarketEndpoint,
 } from "./remote";
 import { installAndStartService, preflightService } from "./service";
 import {
@@ -236,7 +236,9 @@ export class TiloriMcpBridge {
       } catch {
         continue;
       }
-      const key = JSON.stringify([ref.endpoint, market ?? "off"]);
+      const canonicalMarket =
+        market === null ? "off" : isProductionMarketEndpoint(market) ? PRODUCTION_MARKET_ENDPOINT : market;
+      const key = JSON.stringify([ref.endpoint, canonicalMarket]);
       const existing = groupIdx.get(key);
       if (existing !== undefined) {
         if (groups[existing].length < 2) groups[existing].push(ref);
@@ -262,7 +264,11 @@ export class TiloriMcpBridge {
   private readMemoryCache(ref: AccountRef, marketUrl: string | null): ToolCatalogCache | undefined {
     const cached = this.memoryCaches.get(ref.account);
     if (!cached) return undefined;
-    if (cached.tiloriEndpoint !== ref.endpoint || cached.marketEndpoint !== (marketUrl ?? "off")) {
+    const marketMatches =
+      marketUrl === null
+        ? cached.marketEndpoint === "off"
+        : cached.marketEndpoint !== "off" && isSameMarketEndpoint(cached.marketEndpoint, marketUrl);
+    if (cached.tiloriEndpoint !== ref.endpoint || !marketMatches) {
       return undefined;
     }
     return cached;
@@ -393,8 +399,9 @@ export class TiloriMcpBridge {
           prevCache = undefined;
         }
         const cacheTooOld = !prevCache || now - prevCache.fetchedAt > CACHE_REWRITE_MAX_AGE_MS || now - prevCache.fetchedAt < 0;
+        const marketChanged = !prevCache || prevCache.marketEndpoint !== (marketUrl ?? "off");
         const listChanged = !prevCache || !toolListsEqual(prevCache.tools, tools);
-        if (cacheTooOld || listChanged) {
+        if (cacheTooOld || marketChanged || listChanged) {
           try {
             writeToolCache(ref, marketUrl, tools, now);
             this.memoryCaches.delete(ref.account);

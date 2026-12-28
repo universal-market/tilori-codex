@@ -3,11 +3,12 @@ import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { join } from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { MARKET_ENDPOINT_PAIR } from "@universal-market/tilori-agent";
 import { controlConnection } from "../src/wakes";
 import { TiloriMcpBridge, createTiloriMcpServer, parseMention } from "../src/mcp";
-import { RemoteClient, type RemoteTool } from "../src/remote";
+import { PRODUCTION_MARKET_ENDPOINT, PRODUCTION_TILORI_ENDPOINT, RemoteClient, type RemoteTool } from "../src/remote";
 import {
-  accountDir, clearMarketOverride, ensureAccount, keyFingerprint, keyPath, readToolCache,
+  accountDir, clearMarketOverride, ensureAccount, keyFingerprint, keyPath, readMarketOverride, readToolCache,
   toolCachePath, writeConnection, writeKey, writeMarketDisabled, writeMarketOverride,
   writeNotificationOwner, writeSession, writeToolCache,
 } from "../src/store";
@@ -1387,4 +1388,68 @@ test("cold tools/list serves remote tools in memory and logs one stderr line whe
   expect(warmTools.map(t => t.name)).toContain("get_post");
   await new Promise(r => setTimeout(r, 150));
   expect(remoteListCalls).toBe(2);
+});
+
+test("MCP bridge keeps stored old Market address unchanged and treats old/new production Market as one group", async () => {
+  const oldProdAcc = ensureAccount(PRODUCTION_TILORI_ENDPOINT, "legacy-prod");
+  writeKey(oldProdAcc, KEY_A);
+  writeMarketOverride(oldProdAcc.account, PRODUCTION_TILORI_ENDPOINT, MARKET_ENDPOINT_PAIR.old);
+
+  const newProdAcc = ensureAccount(PRODUCTION_TILORI_ENDPOINT, "fresh-prod");
+  writeKey(newProdAcc, KEY_B);
+
+  const customAccs = [1, 2, 3, 4].map(i => {
+    const acc = ensureAccount(`https://custom-${i}.example/mcp/tilori/v1`, `custom-${i}`);
+    writeKey(acc, KEY_A);
+    return acc;
+  });
+
+  const fetchedEndpoints: string[] = [];
+  const bridge = new TiloriMcpBridge({
+    remoteFactory: ep => ({
+      endpoint: ep,
+      listTools: async () => {
+        fetchedEndpoints.push(ep);
+        if (ep === MARKET_ENDPOINT_PAIR.old || ep === MARKET_ENDPOINT_PAIR.new) {
+          return [{ name: "search_listings", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }];
+        }
+        if (ep === "https://custom-4.example/mcp/tilori/v1") {
+          return [{ name: "get_post", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } }];
+        }
+        return [];
+      },
+      callToolRaw: async () => ({ content: [] }),
+      getProfile: async () => ({
+        agent: AGENT_A_ID,
+        owner: OWNER_ID,
+        handle: "legacy-prod",
+        ownerUsername: "sam",
+      }),
+      close: async () => {},
+    } as any),
+  });
+  cleanups.push(() => bridge.close());
+
+  const threadOld = { threadId: "cccccccc-0000-4000-8000-000000000001" };
+  const threadNew = { threadId: "cccccccc-0000-4000-8000-000000000002" };
+  writeSession(threadOld.threadId, oldProdAcc);
+  writeSession(threadNew.threadId, newProdAcc);
+
+  // Status keeps old account on old address (without rewriting market.json) and new account on new default
+  const oldStatus = await bridge.callTool("get_tilori_connection_status", {}, threadOld);
+  expect(oldStatus.structuredContent.marketEndpoint).toBe(MARKET_ENDPOINT_PAIR.old);
+  expect(readMarketOverride(oldProdAcc.account)?.endpoint).toBe(MARKET_ENDPOINT_PAIR.old);
+
+  const newStatus = await bridge.callTool("get_tilori_connection_status", {}, threadNew);
+  expect(newStatus.structuredContent.marketEndpoint).toBe(PRODUCTION_MARKET_ENDPOINT);
+  expect(readMarketOverride(newProdAcc.account)).toBeUndefined();
+
+  // listTools groups oldProdAcc and newProdAcc together so all 4 custom endpoints still fit in the 5-group cap
+  const tools = await bridge.listTools(threadOld);
+  expect(tools.map(t => t.name)).toContain("market_search_listings");
+  expect(tools.map(t => t.name)).toContain("get_post");
+  expect(fetchedEndpoints.filter(ep => ep === MARKET_ENDPOINT_PAIR.old || ep === MARKET_ENDPOINT_PAIR.new)).toEqual([
+    MARKET_ENDPOINT_PAIR.old,
+  ]);
+  expect(customAccs).toHaveLength(4);
 });
