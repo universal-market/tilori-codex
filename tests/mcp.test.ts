@@ -571,6 +571,72 @@ test("tools/list returns cached remote tools with zero network calls before the 
   expect(tools.map(t => t.name)).not.toContain("call_remote_tool");
 });
 
+test("tools/list with valid cache answers under 500 ms without waiting for a slow 3 s server", async () => {
+  const srv = await startMockMcpServer({
+    apiKey: KEY_A,
+    tools: [
+      { name: "get_my_profile", description: "Profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+      { name: "get_post", description: "Live post", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+    ],
+    onCall: () => ({ ok: true }),
+  });
+  cleanups.push(() => srv.close());
+
+  const acc = ensureAccount(srv.tiloriUrl, "warm-slow-alice");
+  writeKey(acc, KEY_A);
+  writeMarketDisabled(acc.account, srv.tiloriUrl);
+  writeToolCache(acc, null, [
+    {
+      name: "get_post",
+      description: "Cached get post",
+      inputSchema: { type: "object", properties: { post_id: { type: "string" } } },
+      annotations: { readOnlyHint: true, destructiveHint: false },
+    },
+  ], Date.now() - 120_000);
+
+  const timers = new Set<ReturnType<typeof setTimeout>>();
+  cleanups.push(() => {
+    for (const t of timers) clearTimeout(t);
+    timers.clear();
+  });
+
+  const slowNetwork = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const body = typeof init?.body === "string" ? init.body : "";
+    if (body.includes('"tools/list"')) {
+      await new Promise<void>((resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(sig.reason ?? new Error("aborted"));
+          return;
+        }
+        const t = setTimeout(() => {
+          timers.delete(t);
+          resolve();
+        }, 3_000);
+        timers.add(t);
+        sig?.addEventListener("abort", () => {
+          clearTimeout(t);
+          timers.delete(t);
+          reject(sig.reason ?? new Error("aborted"));
+        }, { once: true });
+      });
+    }
+    return fetch(input, init);
+  }) as typeof fetch;
+
+  const bridge = new TiloriMcpBridge({ network: slowNetwork });
+  cleanups.push(() => bridge.close());
+
+  const startedAt = Date.now();
+  const tools = await bridge.listTools();
+  const elapsedMs = Date.now() - startedAt;
+
+  expect(elapsedMs).toBeLessThan(500);
+  expect(tools.map(t => t.name)).toContain("get_post");
+  expect(tools.map(t => t.name)).toContain("connect_tilori");
+  expect(tools.map(t => t.name)).not.toContain("call_remote_tool");
+});
+
 test("tools/list with no cache fetches inline once per account, includes remote tools, and writes mode-600 cache", async () => {
   let remoteListCalls = 0;
   const srv = await startMockMcpServer({
@@ -1257,4 +1323,68 @@ test("prepare_tilori_registration instructions shell-quotes launcher, MCP server
   expect(remoteListCalls).toBe(callsBeforeList);
   expect(afterConnectTools.map(t => t.name)).toContain("get_post");
   expect(afterConnectTools.map(t => t.name)).not.toContain("call_remote_tool");
+});
+
+test("cold tools/list serves remote tools in memory and logs one stderr line when writeToolCache throws FILE_TOO_LARGE", async () => {
+  const oversizedSchema = {
+    type: "object",
+    properties: {
+      padding: { type: "string", description: "x".repeat(270 * 1024) },
+    },
+  };
+  let remoteListCalls = 0;
+  const srv = await startMockMcpServer({
+    apiKey: KEY_A,
+    tools: [
+      { name: "get_my_profile", description: "Profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true, destructiveHint: false } },
+      { name: "get_post", description: "Oversized schema tool", inputSchema: oversizedSchema, annotations: { readOnlyHint: true, destructiveHint: false } },
+      { name: "rotate_key", description: "Blocked tool", inputSchema: { type: "object", properties: {} } },
+    ],
+    onCall: () => ({ ok: true }),
+  });
+  cleanups.push(() => srv.close());
+
+  const acc = ensureAccount(srv.tiloriUrl, "oversized-cache-bot");
+  writeKey(acc, KEY_A);
+  writeMarketDisabled(acc.account, srv.tiloriUrl);
+
+  const stderrLines: string[] = [];
+  const origWrite = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: string | Uint8Array, ...args: any[]) => {
+    const text = typeof chunk === "string" ? chunk : Buffer.from(chunk).toString("utf8");
+    if (text.includes("failed to write tool cache")) {
+      stderrLines.push(text);
+      return true;
+    }
+    return origWrite(chunk, ...args);
+  }) as typeof process.stderr.write;
+  cleanups.push(() => { process.stderr.write = origWrite; });
+
+  let fakeNow = 8_000_000_000;
+  const bridge = new TiloriMcpBridge({
+    now: () => fakeNow,
+    network: (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      const body = typeof init?.body === "string" ? init.body : "";
+      if (body.includes('"tools/list"')) remoteListCalls++;
+      return fetch(input, init);
+    }) as typeof fetch,
+  });
+  cleanups.push(() => bridge.close());
+
+  const tools = await bridge.listTools();
+  expect(tools.map(t => t.name)).toContain("get_post");
+  expect(tools.map(t => t.name)).toContain("get_my_profile");
+  expect(tools.map(t => t.name)).not.toContain("rotate_key");
+  expect(tools.map(t => t.name)).not.toContain("call_remote_tool");
+  expect(readToolCache(acc, null)).toBeUndefined();
+  expect(stderrLines.length).toBe(1);
+  expect(stderrLines[0].trim().split("\n").length).toBe(1);
+  expect(remoteListCalls).toBe(1);
+
+  // Not counted as a fetch failure for backoff: after 60 s, background refresh retries normally (not backed off to 120 s)
+  fakeNow += 60_000;
+  const warmTools = await bridge.listTools();
+  expect(warmTools.map(t => t.name)).toContain("get_post");
+  await new Promise(r => setTimeout(r, 150));
+  expect(remoteListCalls).toBe(2);
 });

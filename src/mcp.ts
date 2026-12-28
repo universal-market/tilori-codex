@@ -11,7 +11,7 @@ import {
   fetchDirectCatalogWithClients, filterAllowedRemoteTools,
 } from "./catalog";
 import { BRIDGE_IDENTITY_TOOL, desktopSocketPath } from "./codex";
-import { PLUGIN_VERSION, TiloriError, errorCode, errorMessage, requireThat } from "./errors";
+import { PLUGIN_VERSION, TiloriError, errorCode, errorMessage, requireThat, sanitizeLogText } from "./errors";
 import { assertNoCompetingOwner, offlineHoldState, sendControl } from "./wakes";
 import {
   PRODUCTION_TILORI_ENDPOINT, RemoteClient, type RemoteTool,
@@ -19,7 +19,7 @@ import {
 } from "./remote";
 import { installAndStartService, preflightService } from "./service";
 import {
-  type AccountRef, ConnectionState, type ToolCatalogCache, accountDir, clearPendingSession, connectionDir,
+  type AccountRef, ConnectionState, type ToolCatalogCache, TOOL_CACHE_MAX_TOOLS, accountDir, clearPendingSession, connectionDir,
   ensureAccount, ensureStableLauncher, hasKey, isLegacyConnection, keyFingerprint,
   listSavedAccounts, readAccountMarketEndpoint, readConnection, readKey, readNotificationOwner,
   readPendingSession, readPrincipal, readSession, readToolCache, stableLauncherPath,
@@ -103,6 +103,7 @@ export class TiloriMcpBridge {
   private clients = new Map<string, { client: RemoteClient; fingerprint: string }>();
   private accountRefreshes = new Map<string, Promise<{ ok: boolean; authError: boolean }>>();
   private refreshState = new Map<string, AccountRefreshState>();
+  private memoryCaches = new Map<string, ToolCatalogCache>();
   private scheduledAccounts = new Set<string>();
   private refreshTimers = new Set<ReturnType<typeof setTimeout>>();
   private refreshLoopTasks = new Set<Promise<void>>();
@@ -258,12 +259,22 @@ export class TiloriMcpBridge {
     return true;
   }
 
+  private readMemoryCache(ref: AccountRef, marketUrl: string | null): ToolCatalogCache | undefined {
+    const cached = this.memoryCaches.get(ref.account);
+    if (!cached) return undefined;
+    if (cached.tiloriEndpoint !== ref.endpoint || cached.marketEndpoint !== (marketUrl ?? "off")) {
+      return undefined;
+    }
+    return cached;
+  }
+
   private readGroupCache(refs: AccountRef[]): ToolCatalogCache | undefined {
     for (const ref of refs) {
       if (this.isAuthFailed(ref)) continue;
       let cache: ToolCatalogCache | undefined;
       try {
-        cache = readToolCache(ref, this.marketEndpoint(ref));
+        const marketUrl = this.marketEndpoint(ref);
+        cache = readToolCache(ref, marketUrl) ?? this.readMemoryCache(ref, marketUrl);
       } catch {
         cache = undefined;
       }
@@ -384,7 +395,21 @@ export class TiloriMcpBridge {
         const cacheTooOld = !prevCache || now - prevCache.fetchedAt > CACHE_REWRITE_MAX_AGE_MS || now - prevCache.fetchedAt < 0;
         const listChanged = !prevCache || !toolListsEqual(prevCache.tools, tools);
         if (cacheTooOld || listChanged) {
-          writeToolCache(ref, marketUrl, tools, now);
+          try {
+            writeToolCache(ref, marketUrl, tools, now);
+            this.memoryCaches.delete(ref.account);
+          } catch (writeErr) {
+            process.stderr.write(`[tilori] failed to write tool cache for ${sanitizeLogText(ref.handle)}: ${sanitizeLogText(errorMessage(writeErr))}\n`);
+            this.memoryCaches.set(ref.account, {
+              version: 1,
+              tiloriEndpoint: ref.endpoint,
+              marketEndpoint: marketUrl ?? "off",
+              fetchedAt: now,
+              tools: filterAllowedRemoteTools(tools).slice(0, TOOL_CACHE_MAX_TOOLS),
+            });
+          }
+        } else {
+          this.memoryCaches.delete(ref.account);
         }
         this.refreshState.set(ref.account, {
           lastAttemptAt: now,
@@ -889,6 +914,7 @@ export class TiloriMcpBridge {
     this.scheduledAccounts.clear();
     await Promise.allSettled([...this.clients.values()].map(c => c.client.close()));
     this.clients.clear();
+    this.memoryCaches.clear();
     await Promise.allSettled([...this.accountRefreshes.values(), ...this.refreshLoopTasks]);
   }
 }

@@ -473,7 +473,7 @@ export function toolCachePath(account: string): string {
 }
 
 const CACHED_TEXT_MAX_LEN = 4096;
-const TOOL_CACHE_MAX_TOOLS = 200;
+export const TOOL_CACHE_MAX_TOOLS = 200;
 const TOOL_CACHE_MAX_BYTES = 256 * 1024;
 
 function sanitizeCachedText(text: string): string {
