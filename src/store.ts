@@ -433,6 +433,14 @@ export function writeMarketOverride(account: string, tilori: string, endpoint: s
   writeJsonAtomic(join(accountDir(account), "market.json"), { version: 1, tilori, endpoint });
 }
 
+/** Removes the account's market.json when it belongs to this Tilori endpoint,
+ * so the derived default Market endpoint applies again. */
+export function clearMarketOverride(account: string, tilori: string): void {
+  const rec = readMarketOverride(account);
+  if (!rec || rec.tilori !== tilori) return;
+  try { unlinkSync(join(accountDir(account), "market.json")); } catch {}
+}
+
 export function writeMarketDisabled(account: string, tilori: string): void {
   writeJsonAtomic(join(accountDir(account), "market.json"), { version: 1, tilori, disabled: true });
 }

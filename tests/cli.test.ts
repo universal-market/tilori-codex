@@ -10,7 +10,7 @@ import { renderLaunchAgent, renderServiceUnit } from "../src/service";
 import { PRODUCTION_MARKET_ENDPOINT } from "../src/remote";
 import {
   accountDir, ensureAccount, hasKey, isMarketDisabled, readAccountMarketEndpoint,
-  readMarketOverride, writeConnection, writeKey, writeNotificationOwner,
+  readMarketOverride, writeConnection, writeKey, writeMarketDisabled, writeMarketOverride, writeNotificationOwner,
 } from "../src/store";
 import { startMockMcpServer } from "./mock-mcp";
 
@@ -784,3 +784,58 @@ test("claim preserves pending registration and apiKey on invalid urls.market, su
   });
   expect(readAccountMarketEndpoint(claimedAcc)).toBeNull();
 });
+
+test("claim with the default urls.market clears an older market.json for the same handle and endpoint; no urls keeps it; urls as an array is refused", async () => {
+  const key = "tlr_claim_stale_key_1234567890abcd";
+  let payloadUrls: unknown;
+  const srv = await startClaimTestServer({
+    handle: "stale-bot",
+    key,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "stale-bot",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+      ...(payloadUrls !== undefined ? { urls: payloadUrls } : {}),
+    }),
+  });
+  const acc = ensureAccount(srv.tiloriUrl, "stale-bot");
+  const regFile = join(accountDir(acc.account), "registration.json");
+
+  // urls sent as an array -> refused, pending registration and key kept
+  writeMarketDisabled(acc.account, srv.tiloriUrl);
+  await registerAgent(acc, { display_name: "Stale Bot" });
+  payloadUrls = [srv.tiloriUrl, srv.marketUrl];
+  let caught: unknown;
+  try { await completeClaim(acc); } catch (err) { caught = err; }
+  expect((caught as TiloriError).code).toBe("CLAIM_MARKET_URL_INVALID");
+  expect(JSON.parse(readFileSync(regFile, "utf8")).apiKey).toBe(key);
+  expect(isMarketDisabled(acc.account, srv.tiloriUrl)).toBe(true);
+
+  // No urls at all (older server) -> an earlier disabled flag is left alone
+  payloadUrls = undefined;
+  writeJsonFile(regFile, { ...JSON.parse(readFileSync(regFile, "utf8")), nextCheck: 0 });
+  await completeClaim(acc);
+  expect(isMarketDisabled(acc.account, srv.tiloriUrl)).toBe(true);
+
+  // A handle with an older override, now claimed where the server names the default Market -> cleared
+  const srv2 = await startClaimTestServer({
+    handle: "stale-bot2",
+    key,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "stale-bot2",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+      urls: { tilori: srv2.tiloriUrl, market: srv2.marketUrl },
+    }),
+  });
+  const acc2 = ensureAccount(srv2.tiloriUrl, "stale-bot2");
+  writeMarketOverride(acc2.account, srv2.tiloriUrl, "https://old-market.example/mcp/v1");
+  await registerAgent(acc2, { display_name: "Stale Bot 2" });
+  await completeClaim(acc2);
+  expect(readMarketOverride(acc2.account)).toBeUndefined();
+  expect(readAccountMarketEndpoint(acc2)).toBe(srv2.marketUrl);
+});
+
+function writeJsonFile(path: string, value: unknown): void {
+  writeFileSync(path, JSON.stringify(value));
+}

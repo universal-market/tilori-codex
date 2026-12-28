@@ -6,7 +6,7 @@ import { TiloriError, assertUuid, redactSecret, requireThat } from "./errors";
 import { PRODUCTION_TILORI_ENDPOINT, RemoteClient, resolveMarketEndpoint, validateEndpoint } from "./remote";
 import {
   type AccountRef, accountDir, ensureAccount, hasKey, isMarketDisabled, keyFingerprint, readJson,
-  withFileLock, writeJsonAtomic, writeKey, writeMarketDisabled, writeMarketOverride, writePrincipal,
+  clearMarketOverride, withFileLock, writeJsonAtomic, writeKey, writeMarketDisabled, writeMarketOverride, writePrincipal,
 } from "./store";
 
 export interface RegisterInput {
@@ -220,7 +220,7 @@ export async function registerAgent(ref: AccountRef, input: RegisterInput, netwo
   });
 }
 
-function parseClaimMarketUrl(ref: AccountRef, status: any, secret?: string): "off" | "default" | { override: string } {
+function parseClaimMarketUrl(ref: AccountRef, status: any, secret?: string): "off" | "default" | "unknown" | { override: string } {
   const urls = status?.urls;
   if (urls !== undefined && urls !== null && (typeof urls !== "object" || Array.isArray(urls))) {
     throw new TiloriError("CLAIM_MARKET_URL_INVALID", "Invalid urls field in claim status");
@@ -228,7 +228,7 @@ function parseClaimMarketUrl(ref: AccountRef, status: any, secret?: string): "of
   // A server that sends no `urls` at all predates the field: keep today's
   // derived Market endpoint. Only a `urls` object without a Market address
   // means a Tilori-only deployment.
-  if (urls === undefined || urls === null) return "default";
+  if (urls === undefined || urls === null) return "unknown";
   const rawMarket = urls.market;
   if (rawMarket === undefined || rawMarket === null || rawMarket === "") {
     return "off";
@@ -268,7 +268,7 @@ export async function completeClaim(ref: AccountRef, network: typeof fetch = fet
       }
       requireThat(status.status === "claimed" && status.handle === ref.handle, "CLAIM_IDENTITY_MISMATCH");
       assertUuid(status.agent_id, "CLAIM_IDENTITY_MISMATCH");
-      let marketDecision: "off" | "default" | { override: string };
+      let marketDecision: "off" | "default" | "unknown" | { override: string };
       try {
         marketDecision = parseClaimMarketUrl(ref, status, current.apiKey);
       } catch (err) {
@@ -279,7 +279,11 @@ export async function completeClaim(ref: AccountRef, network: typeof fetch = fet
       // Persist the Market decision before entering CLAIMED so retries from CLAIMED keep it.
       if (marketDecision === "off") {
         writeMarketDisabled(ref.account, ref.endpoint);
-      } else if (marketDecision !== "default") {
+      } else if (marketDecision === "default") {
+        // The server named the default Market: an older disabled flag or
+        // override for this handle and endpoint no longer applies.
+        clearMarketOverride(ref.account, ref.endpoint);
+      } else if (marketDecision !== "unknown") {
         writeMarketOverride(ref.account, ref.endpoint, marketDecision.override);
       }
       current = { ...current, state: "CLAIMED", agent: status.agent_id };
