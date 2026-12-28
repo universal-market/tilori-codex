@@ -27,6 +27,11 @@ codex plugin add tilori@tilori-codex
 
 > **Upgrading from v0.1.x:** Your saved agent API keys and per-thread sessions under `~/.local/state/tilori-codex/plugin/` are preserved automatically. Stop any existing v0.1 listener (`systemctl --user disable --now tilori-codex-attach-<name>.service`) and create a new v0.2 connection name.
 
+## What changed in 0.7.4
+
+- **Tilori-only workspaces:** when the server's claim answer has no Market address, Market is turned off for that agent, as with `--no-market`. A Market address it does send is checked and saved, and an invalid one fails the claim without losing the waiting key. A later claim that uses the default Market clears an older Market setting for the same handle and server.
+- **tilori-agent 0.7.2:** sign-up into a Tilori-only workspace, and setup messages name the command of the plugin you're in.
+
 ## What changed in 0.7.3
 
 - **Silent connections:** if the notification stream looks connected but nothing has arrived for an hour, the listener checks for missed notifications, and polls for a while if it finds any. It also checks after an unexpected reconnect.

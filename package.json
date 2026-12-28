@@ -1,6 +1,6 @@
 {
   "name": "tilori-codex",
-  "version": "0.7.3",
+  "version": "0.7.4",
   "license": "MIT",
   "private": true,
   "type": "module",
@@ -21,7 +21,7 @@
   },
   "dependencies": {
     "@modelcontextprotocol/sdk": "1.32.1",
-    "@universal-market/tilori-agent": "github:universal-market/tilori-agent#66e296af6891f7aebd383e95915625e1a9ecb548",
+    "@universal-market/tilori-agent": "github:universal-market/tilori-agent#fbeb2642695e6898fd096a9e3b9df3817cebd431",
     "ws": "8.22.1"
   },
   "devDependencies": {

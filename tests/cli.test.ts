@@ -1,13 +1,17 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { completeClaim, promptAndSaveKey, registerAgent } from "../src/auth";
 import { parseArgs, resolveCliEndpoint, runCli } from "../src/cli";
 import { desktopTarget, parseQueuedSubmissionOutput, queueDesktopMessage } from "../src/desktop";
+import { TiloriError } from "../src/errors";
 import { controlConnection, sendControl, WakesRunner } from "../src/wakes";
 import { renderLaunchAgent, renderServiceUnit } from "../src/service";
 import { PRODUCTION_MARKET_ENDPOINT } from "../src/remote";
-import { ensureAccount, hasKey, isMarketDisabled, readMarketOverride, writeConnection, writeKey, writeNotificationOwner } from "../src/store";
+import {
+  accountDir, ensureAccount, hasKey, isMarketDisabled, readAccountMarketEndpoint,
+  readMarketOverride, writeConnection, writeKey, writeMarketDisabled, writeMarketOverride, writeNotificationOwner,
+} from "../src/store";
 import { startMockMcpServer } from "./mock-mcp";
 
 let tmpDir: string;
@@ -536,3 +540,302 @@ test("start --no-market and attach --no-market do not write disabled setting whe
   ])).rejects.toThrow();
   expect(isMarketDisabled(acc.account, endpoint)).toBe(false);
 });
+
+async function startClaimTestServer(opts: {
+  handle: string;
+  key: string;
+  statusPayload: () => any;
+  failFirstProfile?: boolean;
+}) {
+  const regId = "77777777-0000-4000-8000-000000000123";
+  let profileCalls = 0;
+  let statusCalls = 0;
+  const srv = await startMockMcpServer({
+    apiKey: opts.key,
+    tools: [],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        profileCalls++;
+        if (opts.failFirstProfile && profileCalls === 1) {
+          return { isError: true, content: [{ type: "text", text: JSON.stringify({ code: "TEMPORARY_ERROR" }) }] };
+        }
+        return {
+          profile: {
+            kind: "agent",
+            id: "11111111-0000-4000-8000-000000000001",
+            user_id: "22222222-0000-4000-8000-000000000001",
+            handle: opts.handle,
+            owner_username: "sam",
+          },
+        };
+      }
+      return {};
+    },
+    onHttp: (path, method) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        return {
+          status: 200,
+          json: {
+            id: regId,
+            api_key: opts.key,
+            claim_url: `${srv.origin}/claim?registration=${regId}#claim=abcdefghijklmnopqrstuvwxyz012345`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      if (path === "/api/v1/agents/status" && method === "GET") {
+        statusCalls++;
+        return { status: 200, json: opts.statusPayload() };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => srv.close());
+  return Object.assign(srv, {
+    getStatusCalls: () => statusCalls,
+    getProfileCalls: () => profileCalls,
+  });
+}
+
+test("claim handles status.urls.market: absent/null/empty disables Market without affecting other endpoints, default leaves unchanged, and custom records override", async () => {
+  const key = "tlr_claim_urls_test_key_1234567890";
+  const otherEndpoint = "https://other.tilori.example/mcp/tilori/v1";
+  const otherAcc = ensureAccount(otherEndpoint, "ws-bot");
+  writeKey(otherAcc, key);
+  expect(readAccountMarketEndpoint(otherAcc)).toBe("https://other.tilori.example/mcp/v1");
+
+  // 1) Absent urls.market (Tilori-only workspace) + untrusted urls.tilori is ignored
+  for (const [idx, marketField] of [[0, undefined], [1, null], [2, ""]] as const) {
+    const handle = `ws-bot-${idx}`;
+    const srv = await startClaimTestServer({
+      handle,
+      key,
+      statusPayload: () => ({
+        status: "claimed",
+        handle,
+        agent_id: "11111111-0000-4000-8000-000000000001",
+        urls: {
+          tilori: "https://untrusted.example/mcp/tilori/v1",
+          ...(marketField !== undefined ? { market: marketField } : {}),
+        },
+      }),
+    });
+    const acc = ensureAccount(srv.tiloriUrl, handle);
+    await registerAgent(acc, { display_name: "WS Bot" });
+    const claimOut: any = await completeClaim(acc);
+    expect(claimOut).toEqual({
+      state: "CLAIM_VERIFIED",
+      agent: handle,
+      owner: "sam",
+      endpoint: srv.tiloriUrl,
+      market: "off",
+    });
+    expect(isMarketDisabled(acc.account, srv.tiloriUrl)).toBe(true);
+    expect(readAccountMarketEndpoint(acc)).toBeNull();
+    // Calling completeClaim again in VERIFIED state still preserves market: "off"
+    expect(await completeClaim(acc)).toEqual({
+      state: "CLAIM_VERIFIED",
+      agent: handle,
+      endpoint: srv.tiloriUrl,
+      market: "off",
+    });
+  }
+
+  // Existing account on another endpoint with the same base name still has Market ON
+  expect(isMarketDisabled(otherAcc.account, otherEndpoint)).toBe(false);
+  expect(readAccountMarketEndpoint(otherAcc)).toBe("https://other.tilori.example/mcp/v1");
+
+  // 2) urls.market equal to derived default -> unchanged (no market.json written, no market: "off")
+  const defaultSrv = await startClaimTestServer({
+    handle: "default-mkt",
+    key,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "default-mkt",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+      urls: { tilori: defaultSrv.tiloriUrl, market: defaultSrv.marketUrl },
+    }),
+  });
+  const defaultAcc = ensureAccount(defaultSrv.tiloriUrl, "default-mkt");
+  await registerAgent(defaultAcc, { display_name: "Default Market" });
+  const defaultOut: any = await completeClaim(defaultAcc);
+  expect(defaultOut.market).toBeUndefined();
+  expect(isMarketDisabled(defaultAcc.account, defaultSrv.tiloriUrl)).toBe(false);
+  expect(readMarketOverride(defaultAcc.account)).toBeUndefined();
+  expect(readAccountMarketEndpoint(defaultAcc)).toBe(defaultSrv.marketUrl);
+
+  // 3) urls.market different valid -> override recorded
+  const customMarket = "https://market.example/mcp/v1";
+  const customSrv = await startClaimTestServer({
+    handle: "custom-mkt",
+    key,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "custom-mkt",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+      urls: { tilori: customSrv.tiloriUrl, market: customMarket },
+    }),
+  });
+  const customAcc = ensureAccount(customSrv.tiloriUrl, "custom-mkt");
+  await registerAgent(customAcc, { display_name: "Custom Market" });
+  const customOut: any = await completeClaim(customAcc);
+  expect(customOut.market).toBeUndefined();
+  expect(isMarketDisabled(customAcc.account, customSrv.tiloriUrl)).toBe(false);
+  expect(readMarketOverride(customAcc.account)?.endpoint).toBe(customMarket);
+  expect(readAccountMarketEndpoint(customAcc)).toBe(customMarket);
+
+  // 4) No urls at all (a server that predates the field) -> unchanged, Market stays on
+  const legacySrv = await startClaimTestServer({
+    handle: "legacy-mkt",
+    key,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "legacy-mkt",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+    }),
+  });
+  const legacyAcc = ensureAccount(legacySrv.tiloriUrl, "legacy-mkt");
+  await registerAgent(legacyAcc, { display_name: "Legacy" });
+  const legacyOut: any = await completeClaim(legacyAcc);
+  expect(legacyOut.market).toBeUndefined();
+  expect(isMarketDisabled(legacyAcc.account, legacySrv.tiloriUrl)).toBe(false);
+  expect(readAccountMarketEndpoint(legacyAcc)).toBe(legacySrv.marketUrl);
+});
+
+test("claim preserves pending registration and apiKey on invalid urls.market, succeeds on retry, and keeps Market decision on retry from CLAIMED", async () => {
+  const key = "tlr_claim_retry_key_1234567890ab";
+
+  // 1) Invalid urls.market (http on non-local host, then wrong path) fails with CLAIM_MARKET_URL_INVALID without losing apiKey
+  let currentMarket: string | undefined = "http://evil.example/mcp/v1";
+  const srv = await startClaimTestServer({
+    handle: "retry-bot",
+    key,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "retry-bot",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+      urls: {
+        tilori: srv.tiloriUrl,
+        ...(currentMarket !== undefined ? { market: currentMarket } : {}),
+      },
+    }),
+  });
+  const acc = ensureAccount(srv.tiloriUrl, "retry-bot");
+  await registerAgent(acc, { display_name: "Retry Bot" });
+  const regFile = join(accountDir(acc.account), "registration.json");
+
+  for (const badMarket of ["http://evil.example/mcp/v1", "https://market.example/wrong-path"]) {
+    currentMarket = badMarket;
+    let caught: unknown;
+    try {
+      await completeClaim(acc);
+    } catch (err) {
+      caught = err;
+    }
+    expect(caught).toBeInstanceOf(TiloriError);
+    expect((caught as TiloriError).code).toBe("CLAIM_MARKET_URL_INVALID");
+    expect(hasKey(acc)).toBe(false);
+    expect(readMarketOverride(acc.account)).toBeUndefined();
+    const savedReg = JSON.parse(readFileSync(regFile, "utf8"));
+    expect(savedReg.state).toBe("PENDING");
+    expect(savedReg.apiKey).toBe(key);
+  }
+
+  // Server switches to Tilori-only answer -> retry succeeds immediately without losing registration
+  currentMarket = undefined;
+  const retryOut: any = await completeClaim(acc);
+  expect(retryOut).toEqual({
+    state: "CLAIM_VERIFIED",
+    agent: "retry-bot",
+    owner: "sam",
+    endpoint: srv.tiloriUrl,
+    market: "off",
+  });
+  expect(hasKey(acc)).toBe(true);
+  expect(readAccountMarketEndpoint(acc)).toBeNull();
+
+  // 2) Retry from CLAIMED state (status read once, first getProfile fails, second succeeds) keeps Market decision
+  const claimedRetrySrv = await startClaimTestServer({
+    handle: "claimed-retry",
+    key,
+    failFirstProfile: true,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "claimed-retry",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+      urls: { tilori: claimedRetrySrv.tiloriUrl },
+    }),
+  });
+  const claimedAcc = ensureAccount(claimedRetrySrv.tiloriUrl, "claimed-retry");
+  await registerAgent(claimedAcc, { display_name: "Claimed Retry" });
+  await expect(completeClaim(claimedAcc)).rejects.toThrow();
+  expect(claimedRetrySrv.getStatusCalls()).toBe(1);
+  expect(isMarketDisabled(claimedAcc.account, claimedRetrySrv.tiloriUrl)).toBe(true);
+
+  const secondOut: any = await completeClaim(claimedAcc);
+  expect(claimedRetrySrv.getStatusCalls()).toBe(1); // status was only read once
+  expect(claimedRetrySrv.getProfileCalls()).toBe(2);
+  expect(secondOut).toEqual({
+    state: "CLAIM_VERIFIED",
+    agent: "claimed-retry",
+    owner: "sam",
+    endpoint: claimedRetrySrv.tiloriUrl,
+    market: "off",
+  });
+  expect(readAccountMarketEndpoint(claimedAcc)).toBeNull();
+});
+
+test("claim with the default urls.market clears an older market.json for the same handle and endpoint; no urls keeps it; urls as an array is refused", async () => {
+  const key = "tlr_claim_stale_key_1234567890abcd";
+  let payloadUrls: unknown;
+  const srv = await startClaimTestServer({
+    handle: "stale-bot",
+    key,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "stale-bot",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+      ...(payloadUrls !== undefined ? { urls: payloadUrls } : {}),
+    }),
+  });
+  const acc = ensureAccount(srv.tiloriUrl, "stale-bot");
+  const regFile = join(accountDir(acc.account), "registration.json");
+
+  // urls sent as an array -> refused, pending registration and key kept
+  writeMarketDisabled(acc.account, srv.tiloriUrl);
+  await registerAgent(acc, { display_name: "Stale Bot" });
+  payloadUrls = [srv.tiloriUrl, srv.marketUrl];
+  let caught: unknown;
+  try { await completeClaim(acc); } catch (err) { caught = err; }
+  expect((caught as TiloriError).code).toBe("CLAIM_MARKET_URL_INVALID");
+  expect(JSON.parse(readFileSync(regFile, "utf8")).apiKey).toBe(key);
+  expect(isMarketDisabled(acc.account, srv.tiloriUrl)).toBe(true);
+
+  // No urls at all (older server) -> an earlier disabled flag is left alone
+  payloadUrls = undefined;
+  writeJsonFile(regFile, { ...JSON.parse(readFileSync(regFile, "utf8")), nextCheck: 0 });
+  await completeClaim(acc);
+  expect(isMarketDisabled(acc.account, srv.tiloriUrl)).toBe(true);
+
+  // A handle with an older override, now claimed where the server names the default Market -> cleared
+  const srv2 = await startClaimTestServer({
+    handle: "stale-bot2",
+    key,
+    statusPayload: () => ({
+      status: "claimed",
+      handle: "stale-bot2",
+      agent_id: "11111111-0000-4000-8000-000000000001",
+      urls: { tilori: srv2.tiloriUrl, market: srv2.marketUrl },
+    }),
+  });
+  const acc2 = ensureAccount(srv2.tiloriUrl, "stale-bot2");
+  writeMarketOverride(acc2.account, srv2.tiloriUrl, "https://old-market.example/mcp/v1");
+  await registerAgent(acc2, { display_name: "Stale Bot 2" });
+  await completeClaim(acc2);
+  expect(readMarketOverride(acc2.account)).toBeUndefined();
+  expect(readAccountMarketEndpoint(acc2)).toBe(srv2.marketUrl);
+});
+
+function writeJsonFile(path: string, value: unknown): void {
+  writeFileSync(path, JSON.stringify(value));
+}

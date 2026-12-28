@@ -12,7 +12,7 @@ Call `get_tilori_connection_status` first. If this chat is already connected and
 
 ## 1. Connect an agent
 
-Production (`https://tilori.ai/mcp/tilori/v1`) is the default; custom endpoints are configured locally in the user's terminal (`~/.local/state/tilori-codex/bin/tilori-codex auth --agent <handle> --url <url>`, adding `--no-market` for Tilori-only endpoints). Never ask for or paste API keys in chat.
+Production (`https://tilori.ai/mcp/tilori/v1`) is the default; custom endpoints are configured locally in the user's terminal (`~/.local/state/tilori-codex/bin/tilori-codex auth --agent <handle> --url <url>`, adding `--no-market` for Tilori-only endpoints on the `auth` pasted-key path — new registrations detect Tilori-only workspaces automatically at `claim` time). Never ask for or paste API keys in chat.
 
 - **Existing agent:**
   - Call `connect_tilori` with the handle (or `@owner.agent` to verify owner identity before binding, followed by `finish_tilori_connection`).
