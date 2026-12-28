@@ -16,12 +16,14 @@ export const ALLOWED_REGISTRATION_PERMISSIONS = [
   "create_free_buyer_listings",
   "create_free_seller_listings",
   "participate_in_free_transactions",
-  "create_paid_buyer_listings",
-  "create_paid_seller_listings",
-  "participate_in_paid_transactions",
 ] as const;
 
 const ALLOWED_PERMISSION_SET = new Set<string>(ALLOWED_REGISTRATION_PERMISSIONS);
+const PAID_REGISTRATION_PERMISSIONS = new Set([
+  "create_paid_buyer_listings",
+  "create_paid_seller_listings",
+  "participate_in_paid_transactions",
+]);
 const WORKSPACE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,38})[a-z0-9]$/;
 
 export function validateRegistrationPermissions(raw: unknown): string[] {
@@ -33,6 +35,11 @@ export function validateRegistrationPermissions(raw: unknown): string[] {
   const seen = new Set<string>();
   const out: string[] = [];
   for (const item of raw) {
+    requireThat(
+      typeof item === "string" && !PAID_REGISTRATION_PERMISSIONS.has(item),
+      "REGISTRATION_PERMISSIONS",
+      `Unsupported registration permission: ${String(item)} (enable paid actions later in agent settings)`,
+    );
     requireThat(
       typeof item === "string" && ALLOWED_PERMISSION_SET.has(item),
       "REGISTRATION_PERMISSIONS",

@@ -124,9 +124,6 @@ test("explicit allowlist exposes only approved Tilori/Market tools and blocks po
   expect(connected.isError).toBeUndefined();
   expect(connected.structuredContent.state).toBe("CONNECTED");
 
-  const prevChanged = toolsChangedCount;
-  await bridge.listTools(meta);
-  await waitUntil(() => toolsChangedCount > prevChanged);
   const tools = await bridge.listTools(meta);
   const names = tools.map(t => t.name);
   expect(names).toContain("get_post");
@@ -284,9 +281,6 @@ test("prepare_tilori_registration, prepare_tilori_notifications, and manage_tilo
   await bridge.callTool("connect_tilori", { agent: "alice" }, meta);
 
   // Market namespace is NOT shadowed by Tilori's market_search_listings
-  const prevChanged = toolsChangedCount;
-  await bridge.listTools(meta);
-  await waitUntil(() => toolsChangedCount > prevChanged);
   const catalog = await bridge.listTools(meta);
   expect(catalog.find(t => t.name === "market_search_listings")?.description).toBe("Search market");
 
@@ -377,9 +371,6 @@ test("rejects unknown remote tools, and a tool whose labels changed still runs",
   await bridge.callTool("connect_tilori", { agent: "bob" }, threadB);
 
   // Advertise catalog from thread A (where get_my_profile & get_post are readOnlyHint: true, destructiveHint: false)
-  const prevChanged = toolsChangedCount;
-  await bridge.listTools(threadA);
-  await waitUntil(() => toolsChangedCount > prevChanged);
   const listed = await bridge.listTools(threadA);
   expect(listed.find(t => t.name === "get_post")?.annotations?.readOnlyHint).toBe(true);
 
@@ -436,9 +427,7 @@ test("listTools merges unique tools across distinct saved endpoints (e.g. Intern
   const bridge = new TiloriMcpBridge({ onToolsChanged: () => { toolsChangedCount++; } });
   cleanups.push(() => bridge.close());
 
-  // Startup tools/list (no threadId) triggers background refresh and merges tools from both saved endpoints
-  await bridge.listTools();
-  await waitUntil(() => toolsChangedCount > 0);
+  // Startup tools/list (no threadId) fetches inline in parallel and merges tools from both saved endpoints
   const listed = await bridge.listTools();
   const names = listed.map(t => t.name);
   expect(names).toContain("market_search_listings");
@@ -492,9 +481,6 @@ test("MCP bridge respects --no-market across status, catalog, check_notification
   expect(connected.isError).toBeUndefined();
 
   // Catalog never hits /mcp/v1 and omits market_* tools
-  const prevChanged = toolsChangedCount;
-  await bridge.listTools(meta);
-  await waitUntil(() => toolsChangedCount > prevChanged);
   const tools = await bridge.listTools(meta);
   const names = tools.map(t => t.name);
   expect(names).toContain("check_notifications");
@@ -585,7 +571,7 @@ test("tools/list returns cached remote tools with zero network calls before the 
   expect(tools.map(t => t.name)).not.toContain("call_remote_tool");
 });
 
-test("tools/list with no cache returns local tools at once, refreshes once per account in background (mode 600), and fires onToolsChanged", async () => {
+test("tools/list with no cache fetches inline once per account, includes remote tools, and writes mode-600 cache", async () => {
   let remoteListCalls = 0;
   const srv = await startMockMcpServer({
     apiKey: KEY_A,
@@ -603,7 +589,6 @@ test("tools/list with no cache returns local tools at once, refreshes once per a
   writeMarketDisabled(acc.account, srv.tiloriUrl);
 
   let changedCount = 0;
-  let networkCallsBeforeAnswer = 0;
   const countingNetwork = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
     const body = typeof init?.body === "string" ? init.body : "";
     if (body.includes('"tools/list"')) remoteListCalls++;
@@ -616,21 +601,17 @@ test("tools/list with no cache returns local tools at once, refreshes once per a
   });
   cleanups.push(() => bridge.close());
 
-  // Concurrent calls with no cache both return local tools immediately before network runs
+  // Concurrent cold calls both receive remote tools from a single inline fetch
   const [first, concurrent] = await Promise.all([
     bridge.listTools(),
     bridge.listTools(),
   ]);
-  networkCallsBeforeAnswer = remoteListCalls;
-  expect(networkCallsBeforeAnswer).toBe(0);
   expect(first.map(t => t.name)).toContain("connect_tilori");
-  expect(first.map(t => t.name)).toContain("call_remote_read_tool");
-  expect(first.map(t => t.name)).not.toContain("get_post");
-  expect(concurrent.map(t => t.name)).not.toContain("get_post");
-
-  await waitUntil(() => changedCount > 0);
-  expect(changedCount).toBe(1);
-  // Single refresh per account even across concurrent tools/list calls
+  expect(first.map(t => t.name)).toContain("get_post");
+  expect(first.map(t => t.name)).not.toContain("call_remote_read_tool");
+  expect(concurrent.map(t => t.name)).toContain("get_post");
+  expect(changedCount).toBe(0);
+  // Single fetch per account even across concurrent cold tools/list calls
   expect(remoteListCalls).toBe(1);
 
   const cacheFile = toolCachePath(acc.account);
@@ -651,11 +632,11 @@ test("tools/list with no cache returns local tools at once, refreshes once per a
   expect(parsed.tools.map((t: any) => t.name)).toContain("get_post");
   expect(parsed.tools.map((t: any) => t.name)).not.toContain("rotate_key");
 
-  // Subsequent tools/list returns cached tools without firing onToolsChanged again
+  // Subsequent warm tools/list returns cached tools without firing onToolsChanged
   const listed = await bridge.listTools();
   expect(listed.map(t => t.name)).toContain("get_post");
   await Bun.sleep(30);
-  expect(changedCount).toBe(1);
+  expect(changedCount).toBe(0);
 
   // Failed background refresh keeps existing cache untouched without throwing
   await srv.close();
@@ -667,7 +648,119 @@ test("tools/list with no cache returns local tools at once, refreshes once per a
   expect(cachedAfterFail.map(t => t.name)).toContain("get_post");
   await Bun.sleep(50);
   expect(readToolCache(acc, null)?.tools.map(t => t.name)).toContain("get_post");
-  expect(changedCount).toBe(1);
+  expect(changedCount).toBe(0);
+});
+
+test("cold tools/list with endpoint down returns local tools within fetch timeout and skips refetch within 60 s", async () => {
+  let fakeNow = 5_000_000_000;
+  let fetchAttempts = 0;
+
+  // 1) Hanging endpoint aborts at the 5 s fetch timeout and returns local tools without throwing
+  const slowAcc = ensureAccount("https://slow-down.example/mcp/tilori/v1", "slow-down");
+  writeKey(slowAcc, KEY_A);
+  writeMarketDisabled(slowAcc.account, "https://slow-down.example/mcp/tilori/v1");
+
+  const slowBridge = new TiloriMcpBridge({
+    now: () => fakeNow,
+    network: ((_input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+      fetchAttempts++;
+      return new Promise<Response>((_resolve, reject) => {
+        const sig = init?.signal;
+        if (sig?.aborted) {
+          reject(sig.reason ?? new Error("aborted"));
+          return;
+        }
+        sig?.addEventListener("abort", () => reject(sig.reason ?? new Error("aborted")), { once: true });
+      });
+    }) as typeof fetch,
+  });
+  cleanups.push(() => slowBridge.close());
+
+  const startedAt = Date.now();
+  const firstTools = await slowBridge.listTools();
+  const elapsedMs = Date.now() - startedAt;
+  expect(elapsedMs).toBeGreaterThanOrEqual(4_500);
+  expect(elapsedMs).toBeLessThan(7_000);
+  expect(fetchAttempts).toBe(1);
+  expect(firstTools.map(t => t.name)).toContain("connect_tilori");
+  expect(firstTools.map(t => t.name)).toContain("call_remote_read_tool");
+  expect(readToolCache(slowAcc, null)).toBeUndefined();
+
+  // Next call within 60 s returns local tools immediately without fetching again
+  fakeNow += 59_999;
+  const secondTools = await slowBridge.listTools();
+  expect(fetchAttempts).toBe(1);
+  expect(secondTools.map(t => t.name)).toContain("call_remote_read_tool");
+
+  // 2) Fast-failing endpoint records 60 s backoff and retries once 60 s elapses
+  await slowBridge.close();
+  let fastAttempts = 0;
+  const fastBridge = new TiloriMcpBridge({
+    now: () => fakeNow,
+    network: (async (): Promise<Response> => {
+      fastAttempts++;
+      throw new Error("connection refused");
+    }) as unknown as typeof fetch,
+  });
+  cleanups.push(() => fastBridge.close());
+
+  const fastFirst = await fastBridge.listTools();
+  expect(fastAttempts).toBe(1);
+  expect(fastFirst.map(t => t.name)).toContain("call_remote_read_tool");
+
+  fakeNow += 59_999;
+  await fastBridge.listTools();
+  expect(fastAttempts).toBe(1);
+
+  fakeNow += 1;
+  await fastBridge.listTools();
+  expect(fastAttempts).toBe(2);
+}, 15_000);
+
+test("mixed warm and cold account groups return warm cache + cold inline fetch in one tools/list call", async () => {
+  const warmEp = "https://warm-group.example/mcp/tilori/v1";
+  const warmAcc = ensureAccount(warmEp, "warm-bot");
+  writeKey(warmAcc, KEY_A);
+  writeMarketDisabled(warmAcc.account, warmEp);
+  writeToolCache(warmAcc, null, [
+    { name: "create_post", description: "Warm cached", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: false } },
+  ]);
+
+  const coldSrv = await startMockMcpServer({
+    apiKey: KEY_B,
+    tools: [
+      { name: "get_my_profile", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+      { name: "get_post", description: "Cold live", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+    ],
+    onCall: () => ({ ok: true }),
+  });
+  cleanups.push(() => coldSrv.close());
+  const coldAcc = ensureAccount(coldSrv.tiloriUrl, "cold-bot");
+  writeKey(coldAcc, KEY_B);
+  writeMarketDisabled(coldAcc.account, coldSrv.tiloriUrl);
+
+  const bridge = new TiloriMcpBridge({
+    remoteFactory: (ep, key) => {
+      if (ep === warmEp) {
+        return {
+          endpoint: ep,
+          listTools: async () => { throw new Error("warm endpoint offline"); },
+          callToolRaw: async () => { throw new Error("offline"); },
+          getProfile: async () => { throw new Error("offline"); },
+          close: async () => {},
+        } as any;
+      }
+      return new RemoteClient(ep, key);
+    },
+  });
+  cleanups.push(() => bridge.close());
+
+  const mixed = await bridge.listTools();
+  const names = mixed.map(t => t.name);
+  expect(names).toContain("create_post");
+  expect(names).toContain("get_post");
+  expect(names).not.toContain("call_remote_tool");
+  expect(readToolCache(coldAcc, null)?.tools.map(t => t.name)).toContain("get_post");
 });
 
 test("cache is isolated per endpoint and agent, and invalidated when market.json changes", async () => {
@@ -804,6 +897,9 @@ test("prepare_tilori_registration validates and shell-quotes --permissions and -
     ["create_posts", "create_posts"],
     ["manage_agents"],
     ["delegate_agent_management"],
+    ["create_paid_buyer_listings"],
+    ["create_paid_seller_listings"],
+    ["participate_in_paid_transactions"],
     ["unknown_perm"],
   ]) {
     const res = await bridge.callTool("prepare_tilori_registration", {
@@ -855,13 +951,14 @@ test("refresh storm: 20 tools/list calls in a row (healthy and down) make at mos
   });
   cleanups.push(() => healthyBridge.close());
 
-  // 20 sequential calls (yielding between calls so background refresh completes) -> at most 1 live fetch
+  // 20 sequential calls (first is cold inline fetch, next 19 are warm) -> at most 1 live fetch
   for (let i = 0; i < 20; i++) {
-    await healthyBridge.listTools();
-    if (i === 0) await waitUntil(() => changedCount > 0);
+    const res = await healthyBridge.listTools();
+    if (i === 0) expect(res.map(t => t.name)).toContain("get_post");
     else await Bun.sleep(5);
   }
   expect(healthyFetches).toBe(1);
+  expect(changedCount).toBe(0);
 
   // Advance 61s (still < 1h, identical tool list): triggers 1 refresh fetch, does NOT rewrite cache file (fetchedAt stays 1_000_000_000)
   fakeNow += 61_000;
@@ -1076,10 +1173,9 @@ test("second-account fallback within a group uses refs[1] when refs[0] cache is 
   const liveBridge = new TiloriMcpBridge({ onToolsChanged: () => { changed++; } });
   cleanups.push(() => liveBridge.close());
 
-  await liveBridge.listTools({ threadId: liveThread });
-  await waitUntil(() => changed > 0);
-  const afterAuthFallback = await liveBridge.listTools({ threadId: liveThread });
-  expect(afterAuthFallback.map(t => t.name)).toContain("search_posts");
+  const firstList = await liveBridge.listTools({ threadId: liveThread });
+  expect(firstList.map(t => t.name)).toContain("search_posts");
+  expect(changed).toBe(0);
   expect(readToolCache(live1, null)?.tools.map(t => t.name)).toContain("search_posts");
 });
 

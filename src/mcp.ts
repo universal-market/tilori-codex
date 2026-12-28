@@ -417,11 +417,29 @@ export class TiloriMcpBridge {
     return task;
   }
 
-  private scheduleBackgroundRefresh(groups: AccountRef[][], answered: RemoteTool[]): void {
-    if (this.closed || groups.length === 0) return;
+  private async refreshAccountOrJoin(ref: AccountRef, now: number): Promise<{ ok: boolean; authError: boolean } | undefined> {
+    const inflight = this.accountRefreshes.get(ref.account);
+    if (inflight) return inflight;
+    if (this.shouldSkipRefresh(ref, now)) return undefined;
+    return this.runAccountRefresh(ref);
+  }
+
+  private async refreshGroup(refs: AccountRef[], now: number): Promise<void> {
+    try {
+      const target = this.selectGroupRefreshTarget(refs);
+      if (!target) return;
+      const res = await this.refreshAccountOrJoin(target, now);
+      if (!this.closed && res && !res.ok && res.authError && target === refs[0] && refs[1]) {
+        await this.refreshAccountOrJoin(refs[1], this.now());
+      }
+    } catch {}
+  }
+
+  private scheduleBackgroundRefresh(warmGroups: AccountRef[][], allGroups: AccountRef[][], answered: RemoteTool[]): void {
+    if (this.closed || warmGroups.length === 0) return;
     const now = this.now();
     const entries: { refs: AccountRef[]; target: AccountRef }[] = [];
-    for (const refs of groups) {
+    for (const refs of warmGroups) {
       const target = this.selectGroupRefreshTarget(refs);
       if (!target) continue;
       if (this.accountRefreshes.has(target.account) || this.scheduledAccounts.has(target.account)) continue;
@@ -436,18 +454,9 @@ export class TiloriMcpBridge {
       if (this.closed) return;
       const loopTask = (async () => {
         try {
-          await Promise.all(entries.map(async ({ refs, target }) => {
-            try {
-              const res = await this.runAccountRefresh(target);
-              if (!this.closed && !res.ok && res.authError && target === refs[0] && refs[1]) {
-                if (!this.accountRefreshes.has(refs[1].account) && !this.shouldSkipRefresh(refs[1], this.now())) {
-                  await this.runAccountRefresh(refs[1]);
-                }
-              }
-            } catch {}
-          }));
+          await Promise.all(entries.map(({ refs }) => this.refreshGroup(refs, this.now())));
           if (this.closed) return;
-          const updated = this.readCachedToolList(groups);
+          const updated = this.readCachedToolList(allGroups);
           if (!toolListsEqual(answered, updated)) {
             this.notifyToolsChanged();
           }
@@ -462,13 +471,26 @@ export class TiloriMcpBridge {
   }
 
   /**
-   * Returns local tools + cached allowlisted remote tools immediately with no network,
-   * then refreshes the disk cache in the background and notifies on changes.
+   * Returns local tools + allowlisted remote tools.
+   * Groups with a valid cache answer from cache at once and refresh in the background;
+   * groups without a valid cache fetch inline in parallel (writing the cache) so cold startups still expose remote tools.
    */
   async listTools(meta?: any): Promise<RemoteTool[]> {
     const groups = this.selectAccountGroups(meta);
+    const warmGroups: AccountRef[][] = [];
+    const coldGroups: AccountRef[][] = [];
+    for (const refs of groups) {
+      if (this.readGroupCache(refs)) warmGroups.push(refs);
+      else coldGroups.push(refs);
+    }
+
+    if (!this.closed && coldGroups.length > 0) {
+      const now = this.now();
+      await Promise.all(coldGroups.map(refs => this.refreshGroup(refs, now)));
+    }
+
     const answered = this.readCachedToolList(groups);
-    this.scheduleBackgroundRefresh(groups, answered);
+    this.scheduleBackgroundRefresh(warmGroups, groups, answered);
     return answered;
   }
 

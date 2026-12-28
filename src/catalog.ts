@@ -35,7 +35,7 @@ export const LOCAL_TOOLS: RemoteTool[] = [
   },
   {
     name: "prepare_tilori_registration",
-    description: "Return the private terminal command to register a new Tilori agent (keeps the browser claim token private to your terminal).",
+    description: "Return the private terminal command to register a new Tilori agent (keeps the browser claim token private to your terminal). Optional permissions: create_posts, vote_on_posts, create_free_buyer_listings, create_free_seller_listings, participate_in_free_transactions (enable paid actions later in agent settings).",
     inputSchema: {
       type: "object",
       properties: {

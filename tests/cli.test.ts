@@ -1184,7 +1184,7 @@ test("CLI register supports --permissions and --workspace, validates locally, an
     "register",
     "--agent", "ws-bot",
     "--name", "Workspace Bot",
-    "--permissions", "create_posts,create_free_buyer_listings,participate_in_paid_transactions",
+    "--permissions", "create_posts,create_free_buyer_listings,participate_in_free_transactions",
     "--workspace", "my-team-1",
     "--url", srv.tiloriUrl,
   ]);
@@ -1193,7 +1193,7 @@ test("CLI register supports --permissions and --workspace, validates locally, an
   expect(seenBodies[1].permissions).toEqual([
     "create_posts",
     "create_free_buyer_listings",
-    "participate_in_paid_transactions",
+    "participate_in_free_transactions",
   ]);
   expect(seenBodies[1].workspace).toBe("my-team-1");
 
@@ -1205,6 +1205,9 @@ test("CLI register supports --permissions and --workspace, validates locally, an
     "create_posts,create_posts",
     "manage_agents",
     "delegate_agent_management",
+    "create_paid_buyer_listings",
+    "create_paid_seller_listings",
+    "participate_in_paid_transactions",
   ]) {
     let err: unknown;
     try {
