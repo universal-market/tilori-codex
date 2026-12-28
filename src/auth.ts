@@ -3,10 +3,10 @@ import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { TiloriError, assertUuid, redactSecret, requireThat } from "./errors";
-import { PRODUCTION_TILORI_ENDPOINT, RemoteClient, validateEndpoint } from "./remote";
+import { PRODUCTION_TILORI_ENDPOINT, RemoteClient, resolveMarketEndpoint, validateEndpoint } from "./remote";
 import {
-  type AccountRef, accountDir, ensureAccount, hasKey, keyFingerprint, readJson,
-  withFileLock, writeJsonAtomic, writeKey, writePrincipal,
+  type AccountRef, accountDir, ensureAccount, hasKey, isMarketDisabled, keyFingerprint, readJson,
+  withFileLock, writeJsonAtomic, writeKey, writeMarketDisabled, writeMarketOverride, writePrincipal,
 } from "./store";
 
 export interface RegisterInput {
@@ -126,7 +126,14 @@ export function getClaimView(ref: AccountRef) {
       instructions: "Registration response is saved privately, but its claim_url origin did not match. Pass the confirmed claim_origin to recover without re-registering.",
     };
   }
-  if (rec.state === "VERIFIED") return { state: "CLAIM_VERIFIED" as const, agent: ref.handle, endpoint: ref.endpoint };
+  if (rec.state === "VERIFIED") {
+    return {
+      state: "CLAIM_VERIFIED" as const,
+      agent: ref.handle,
+      endpoint: ref.endpoint,
+      ...(isMarketDisabled(ref.account, ref.endpoint) ? { market: "off" as const } : {}),
+    };
+  }
   if (rec.state === "PENDING" && (rec.expires ?? 0) <= Date.now()) {
     return {
       state: "REGISTRATION_EXPIRED" as const,
@@ -213,6 +220,30 @@ export async function registerAgent(ref: AccountRef, input: RegisterInput, netwo
   });
 }
 
+function parseClaimMarketUrl(ref: AccountRef, status: any, secret?: string): "off" | "default" | { override: string } {
+  const urls = status?.urls;
+  if (urls !== undefined && urls !== null && (typeof urls !== "object" || Array.isArray(urls))) {
+    throw new TiloriError("CLAIM_MARKET_URL_INVALID", "Invalid urls field in claim status");
+  }
+  // A server that sends no `urls` at all predates the field: keep today's
+  // derived Market endpoint. Only a `urls` object without a Market address
+  // means a Tilori-only deployment.
+  if (urls === undefined || urls === null) return "default";
+  const rawMarket = urls.market;
+  if (rawMarket === undefined || rawMarket === null || rawMarket === "") {
+    return "off";
+  }
+  let validated: string;
+  try {
+    validated = resolveMarketEndpoint(ref.endpoint, rawMarket as string);
+  } catch (err) {
+    const detail = err instanceof Error ? redactSecret(err.message, secret) : "Invalid Market URL";
+    throw new TiloriError("CLAIM_MARKET_URL_INVALID", `Invalid Market URL in claim status: ${detail}`);
+  }
+  const defaultMarket = resolveMarketEndpoint(ref.endpoint);
+  return validated === defaultMarket ? "default" : { override: validated };
+}
+
 export async function completeClaim(ref: AccountRef, network: typeof fetch = fetch) {
   return withFileLock(accountDir(ref.account), async () => {
     const rec = readJson<RegistrationRecord>(regPath(ref), true);
@@ -237,6 +268,20 @@ export async function completeClaim(ref: AccountRef, network: typeof fetch = fet
       }
       requireThat(status.status === "claimed" && status.handle === ref.handle, "CLAIM_IDENTITY_MISMATCH");
       assertUuid(status.agent_id, "CLAIM_IDENTITY_MISMATCH");
+      let marketDecision: "off" | "default" | { override: string };
+      try {
+        marketDecision = parseClaimMarketUrl(ref, status, current.apiKey);
+      } catch (err) {
+        // Restore pending registration state (including apiKey and previous nextCheck) so a retry can succeed.
+        writeJsonAtomic(regPath(ref), current);
+        throw err;
+      }
+      // Persist the Market decision before entering CLAIMED so retries from CLAIMED keep it.
+      if (marketDecision === "off") {
+        writeMarketDisabled(ref.account, ref.endpoint);
+      } else if (marketDecision !== "default") {
+        writeMarketOverride(ref.account, ref.endpoint, marketDecision.override);
+      }
       current = { ...current, state: "CLAIMED", agent: status.agent_id };
       writeJsonAtomic(regPath(ref), current);
     }
@@ -253,7 +298,13 @@ export async function completeClaim(ref: AccountRef, network: typeof fetch = fet
       writePrincipal(ref.account, { ...profile, ...(fp ? { keyFingerprint: fp } : {}) });
       const { apiKey: _k, claimUrl: _u, rawResponse: _r, ...safe } = current;
       writeJsonAtomic(regPath(ref), { ...safe, state: "VERIFIED" });
-      return { state: "CLAIM_VERIFIED" as const, agent: ref.handle, owner: profile.ownerUsername ?? profile.owner, endpoint: ref.endpoint };
+      return {
+        state: "CLAIM_VERIFIED" as const,
+        agent: ref.handle,
+        owner: profile.ownerUsername ?? profile.owner,
+        endpoint: ref.endpoint,
+        ...(isMarketDisabled(ref.account, ref.endpoint) ? { market: "off" as const } : {}),
+      };
     } finally {
       await remote.close();
     }
