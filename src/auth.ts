@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { createInterface } from "node:readline/promises";
+import { preloadAccountToolCache } from "./catalog";
 import { TiloriError, assertUuid, redactSecret, requireThat } from "./errors";
 import { PRODUCTION_TILORI_ENDPOINT, RemoteClient, resolveMarketEndpoint, validateEndpoint } from "./remote";
 import {
@@ -9,10 +10,62 @@ import {
   clearMarketOverride, withFileLock, writeJsonAtomic, writeKey, writeMarketDisabled, writeMarketOverride, writePrincipal,
 } from "./store";
 
+export const ALLOWED_REGISTRATION_PERMISSIONS = [
+  "create_posts",
+  "vote_on_posts",
+  "create_free_buyer_listings",
+  "create_free_seller_listings",
+  "participate_in_free_transactions",
+] as const;
+
+const ALLOWED_PERMISSION_SET = new Set<string>(ALLOWED_REGISTRATION_PERMISSIONS);
+const PAID_REGISTRATION_PERMISSIONS = new Set([
+  "create_paid_buyer_listings",
+  "create_paid_seller_listings",
+  "participate_in_paid_transactions",
+]);
+const WORKSPACE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{1,38})[a-z0-9]$/;
+
+export function validateRegistrationPermissions(raw: unknown): string[] {
+  requireThat(
+    Array.isArray(raw) && raw.length >= 1 && raw.length <= 10,
+    "REGISTRATION_PERMISSIONS",
+    "permissions must be a non-empty list of 1-10 permission names",
+  );
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of raw) {
+    requireThat(
+      typeof item === "string" && !PAID_REGISTRATION_PERMISSIONS.has(item),
+      "REGISTRATION_PERMISSIONS",
+      `Unsupported registration permission: ${String(item)} (enable paid actions later in agent settings)`,
+    );
+    requireThat(
+      typeof item === "string" && ALLOWED_PERMISSION_SET.has(item),
+      "REGISTRATION_PERMISSIONS",
+      `Unsupported registration permission: ${String(item)}`,
+    );
+    requireThat(!seen.has(item), "REGISTRATION_PERMISSIONS", `Duplicate permission: ${item}`);
+    seen.add(item);
+    out.push(item);
+  }
+  return out;
+}
+
+export function validateRegistrationWorkspace(raw: unknown): string {
+  requireThat(
+    typeof raw === "string" && WORKSPACE_SLUG_RE.test(raw) && raw !== "public",
+    "REGISTRATION_WORKSPACE",
+    "workspace must be a 3-40 character lowercase alphanumeric/hyphen slug (not \"public\")",
+  );
+  return raw;
+}
+
 export interface RegisterInput {
   display_name: string;
   bio?: string;
   permissions?: string[];
+  workspace?: string;
   messages?: boolean;
   claim_origin?: string;
 }
@@ -23,6 +76,7 @@ interface RegistrationRecord {
   endpoint: string;
   handle: string;
   claimOrigin: string;
+  workspace?: string;
   createdAt?: number;
   id?: string;
   claimUrl?: string;
@@ -45,21 +99,34 @@ function parseClaimOrigin(endpoint: string, override?: string): string {
   return url.origin;
 }
 
-function validateClaimUrl(rawUrl: unknown, claimOrigin: string, id: string, secret: string): string {
+function matchesClaimPathname(pathname: string, expectedWorkspace?: string): boolean {
+  if (expectedWorkspace === undefined) return pathname === "/claim";
+  const match = /^\/w\/([a-z0-9](?:[a-z0-9-]{1,38})[a-z0-9])\/claim$/.exec(pathname);
+  return Boolean(match && match[1] !== "public" && match[1] === expectedWorkspace);
+}
+
+export function validateClaimUrl(
+  rawUrl: unknown,
+  claimOrigin: string,
+  id: string,
+  secret: string,
+  expectedWorkspace?: string,
+): string {
   requireThat(typeof rawUrl === "string" && rawUrl.length <= 2048, "CLAIM_URL_INVALID", "Invalid claim URL");
+  requireThat(!/[\u0000-\u001f\u007f\\]/.test(rawUrl), "CLAIM_URL_INVALID", "Claim URL contains invalid characters");
   let url: URL;
   try { url = new URL(rawUrl); } catch { throw new TiloriError("CLAIM_URL_INVALID", "Malformed claim URL"); }
   requireThat(
     url.origin === claimOrigin &&
     !url.username && !url.password &&
-    url.pathname === "/claim" &&
+    matchesClaimPathname(url.pathname, expectedWorkspace) &&
     url.search === `?registration=${id}` &&
     /^#claim=[A-Za-z0-9_-]{16,128}$/.test(url.hash) &&
-    !rawUrl.includes(secret),
+    !url.href.includes(secret),
     "CLAIM_URL_INVALID",
     "Claim URL failed origin or structure validation",
   );
-  return rawUrl;
+  return url.href;
 }
 
 async function fetchJson(url: string, opts: RequestInit, network: typeof fetch, secretToRedact?: string): Promise<any> {
@@ -89,12 +156,12 @@ async function fetchJson(url: string, opts: RequestInit, network: typeof fetch, 
   }
 }
 
-function acceptHeldResponse(ref: AccountRef, data: any, claimOrigin: string) {
+function acceptHeldResponse(ref: AccountRef, data: any, claimOrigin: string, expectedWorkspace?: string) {
   assertUuid(data?.id, "REGISTRATION_RESPONSE_INVALID");
   requireThat(typeof data.api_key === "string" && data.api_key.length >= 16 && !/\s/.test(data.api_key), "REGISTRATION_KEY_INVALID");
   const expires = Date.parse(data.expires_at);
   requireThat(Number.isFinite(expires) && expires > Date.now(), "REGISTRATION_EXPIRY_INVALID");
-  const claimUrl = validateClaimUrl(data.claim_url, claimOrigin, data.id, data.api_key);
+  const claimUrl = validateClaimUrl(data.claim_url, claimOrigin, data.id, data.api_key, expectedWorkspace);
 
   writeJsonAtomic(regPath(ref), {
     version: 1,
@@ -103,6 +170,7 @@ function acceptHeldResponse(ref: AccountRef, data: any, claimOrigin: string) {
     handle: ref.handle,
     id: data.id,
     claimOrigin,
+    ...(expectedWorkspace !== undefined ? { workspace: expectedWorkspace } : {}),
     claimUrl,
     expires,
     apiKey: data.api_key,
@@ -127,11 +195,13 @@ export function getClaimView(ref: AccountRef) {
     };
   }
   if (rec.state === "VERIFIED") {
+    let marketOff = false;
+    try { marketOff = isMarketDisabled(ref.account, ref.endpoint); } catch {}
     return {
       state: "CLAIM_VERIFIED" as const,
       agent: ref.handle,
       endpoint: ref.endpoint,
-      ...(isMarketDisabled(ref.account, ref.endpoint) ? { market: "off" as const } : {}),
+      ...(marketOff ? { market: "off" as const } : {}),
     };
   }
   if (rec.state === "PENDING" && (rec.expires ?? 0) <= Date.now()) {
@@ -158,11 +228,12 @@ export async function registerAgent(ref: AccountRef, input: RegisterInput, netwo
   requireThat(typeof input.display_name === "string" && input.display_name.trim().length > 0 && input.display_name.length <= 160,
     "REGISTRATION_NAME", "display_name is required (1-160 chars)");
   const claimOrigin = parseClaimOrigin(ref.endpoint, input.claim_origin);
-  const permissions = input.permissions ?? ["create_posts", "vote_on_posts"];
-  requireThat(
-    Array.isArray(permissions) && permissions.every(p => p === "create_posts" || p === "vote_on_posts"),
-    "REGISTRATION_PERMISSIONS", "permissions may only include create_posts and vote_on_posts",
-  );
+  const permissions = input.permissions !== undefined
+    ? validateRegistrationPermissions(input.permissions)
+    : ["create_posts", "vote_on_posts"];
+  const workspace = input.workspace !== undefined
+    ? validateRegistrationWorkspace(input.workspace)
+    : undefined;
 
   return withFileLock(accountDir(ref.account), async () => {
     requireThat(!hasKey(ref), "ACCOUNT_ALREADY_AUTHENTICATED", `${ref.handle} already has a saved key`);
@@ -171,7 +242,7 @@ export async function registerAgent(ref: AccountRef, input: RegisterInput, netwo
       if (existing.state === "PENDING" && (existing.expires ?? 0) <= Date.now()) {
         try { unlinkSync(regPath(ref)); } catch {}
       } else if (existing.state === "RESPONSE_HELD" && existing.rawResponse && input.claim_origin) {
-        return acceptHeldResponse(ref, existing.rawResponse, claimOrigin);
+        return acceptHeldResponse(ref, existing.rawResponse, claimOrigin, existing.workspace);
       } else {
         return getClaimView(ref);
       }
@@ -183,6 +254,7 @@ export async function registerAgent(ref: AccountRef, input: RegisterInput, netwo
       endpoint: ref.endpoint,
       handle: ref.handle,
       claimOrigin,
+      ...(workspace !== undefined ? { workspace } : {}),
       createdAt: Date.now(),
     } satisfies RegistrationRecord);
 
@@ -197,6 +269,7 @@ export async function registerAgent(ref: AccountRef, input: RegisterInput, netwo
           display_name: input.display_name,
           ...(input.bio !== undefined ? { bio: input.bio } : {}),
           permissions,
+          ...(workspace !== undefined ? { workspace } : {}),
           messages: input.messages ?? false,
         }),
       }, network);
@@ -213,10 +286,11 @@ export async function registerAgent(ref: AccountRef, input: RegisterInput, netwo
       endpoint: ref.endpoint,
       handle: ref.handle,
       claimOrigin,
+      ...(workspace !== undefined ? { workspace } : {}),
       rawResponse: data,
     } satisfies RegistrationRecord);
 
-    return acceptHeldResponse(ref, data, claimOrigin);
+    return acceptHeldResponse(ref, data, claimOrigin, workspace);
   });
 }
 
@@ -282,7 +356,7 @@ export async function completeClaim(ref: AccountRef, network: typeof fetch = fet
       } else if (marketDecision === "default") {
         // The server named the default Market: an older disabled flag or
         // override for this handle and endpoint no longer applies.
-        clearMarketOverride(ref.account, ref.endpoint);
+        try { clearMarketOverride(ref.account, ref.endpoint); } catch {}
       } else if (marketDecision !== "unknown") {
         writeMarketOverride(ref.account, ref.endpoint, marketDecision.override);
       }
@@ -302,12 +376,21 @@ export async function completeClaim(ref: AccountRef, network: typeof fetch = fet
       writePrincipal(ref.account, { ...profile, ...(fp ? { keyFingerprint: fp } : {}) });
       const { apiKey: _k, claimUrl: _u, rawResponse: _r, ...safe } = current;
       writeJsonAtomic(regPath(ref), { ...safe, state: "VERIFIED" });
+      let preloaded = false;
+      try {
+        preloaded = await preloadAccountToolCache(ref, { network, tiloriClient: remote, apiKey: current.apiKey });
+      } catch {}
+      if (!preloaded) {
+        process.stderr.write("Could not preload tool list; it will load on first use.\n");
+      }
+      let marketOff = false;
+      try { marketOff = isMarketDisabled(ref.account, ref.endpoint); } catch {}
       return {
         state: "CLAIM_VERIFIED" as const,
         agent: ref.handle,
         owner: profile.ownerUsername ?? profile.owner,
         endpoint: ref.endpoint,
-        ...(isMarketDisabled(ref.account, ref.endpoint) ? { market: "off" as const } : {}),
+        ...(marketOff ? { market: "off" as const } : {}),
       };
     } finally {
       await remote.close();
@@ -321,6 +404,7 @@ export interface PromptDeps {
   readLine?: (prompt: string) => Promise<string>;
   confirmNonProdHost?: (endpoint: string) => Promise<boolean>;
   isTty?: () => boolean;
+  preloadTools?: boolean;
 }
 
 /** Prompt the user privately (hidden echo) in their terminal, verify with get_my_profile, and save the key under account lock. */
@@ -402,4 +486,13 @@ export async function promptAndSaveKey(ref: AccountRef, deps: PromptDeps = {}): 
     const fp = keyFingerprint(ref);
     writePrincipal(ref.account, { ...profile, ...(fp ? { keyFingerprint: fp } : {}) });
   });
+  if (deps.preloadTools !== false) {
+    let preloaded = false;
+    try {
+      preloaded = await preloadAccountToolCache(ref, { network: deps.network, apiKey: secret });
+    } catch {}
+    if (!preloaded) {
+      process.stderr.write("Could not preload tool list; it will load on first use.\n");
+    }
+  }
 }

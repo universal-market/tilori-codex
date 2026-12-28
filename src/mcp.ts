@@ -5,7 +5,11 @@ import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { checkQueueBinding, desktopTarget, prepareDesktopState } from "./desktop";
-import { getClaimView } from "./auth";
+import { getClaimView, validateRegistrationPermissions, validateRegistrationWorkspace } from "./auth";
+import {
+  COLD_FALLBACK_TOOLS, LOCAL_TOOLS, MARKET_PREFIX, RESERVED_TOOL_NAMES,
+  fetchDirectCatalogWithClients, filterAllowedRemoteTools,
+} from "./catalog";
 import { BRIDGE_IDENTITY_TOOL, desktopSocketPath } from "./codex";
 import { PLUGIN_VERSION, TiloriError, errorCode, errorMessage, requireThat } from "./errors";
 import { assertNoCompetingOwner, offlineHoldState, sendControl } from "./wakes";
@@ -15,158 +19,31 @@ import {
 } from "./remote";
 import { installAndStartService, preflightService } from "./service";
 import {
-  type AccountRef, ConnectionState, accountDir, clearPendingSession, connectionDir,
+  type AccountRef, ConnectionState, type ToolCatalogCache, accountDir, clearPendingSession, connectionDir,
   ensureAccount, ensureStableLauncher, hasKey, isLegacyConnection, keyFingerprint,
   listSavedAccounts, readAccountMarketEndpoint, readConnection, readKey, readNotificationOwner,
-  readPendingSession, readPrincipal, readSession, stableLauncherPath,
+  readPendingSession, readPrincipal, readSession, readToolCache, stableLauncherPath,
   validateConnectionName, validateHandle, validateThreadId, withFileLock,
-  writeConnection, writeNotificationOwner, writePendingSession, writePrincipal, writeSession,
+  writeConnection, writeNotificationOwner, writePendingSession, writePrincipal, writeSession, writeToolCache,
 } from "./store";
 
-const MARKET_PREFIX = "market_";
-const EMPTY_SCHEMA = { type: "object", properties: {}, additionalProperties: false };
+function canonicalValue(val: unknown): unknown {
+  if (Array.isArray(val)) return val.map(canonicalValue);
+  if (val && typeof val === "object") {
+    const sorted: Record<string, unknown> = {};
+    for (const k of Object.keys(val as Record<string, unknown>).sort()) {
+      const v = (val as Record<string, unknown>)[k];
+      if (v !== undefined) sorted[k] = canonicalValue(v);
+    }
+    return sorted;
+  }
+  return val;
+}
 
-const LOCAL_TOOLS: RemoteTool[] = [
-  {
-    name: "get_tilori_connection_status",
-    description: "Report this conversation's bound Tilori agent, saved accounts, and notification listener status.",
-    inputSchema: EMPTY_SCHEMA,
-    annotations: { readOnlyHint: true, destructiveHint: false },
-  },
-  {
-    name: "connect_tilori",
-    description: "Bind this conversation to an existing Tilori agent (handle or @owner.agent). Uses Production by default, or an already-authenticated saved account for that handle; custom endpoints are configured via the local CLI.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        agent: { type: "string", description: "Agent handle or @owner.agent mention." },
-        owner: { type: "string", description: "Optional expected owner username to verify before binding." },
-      },
-      required: ["agent"],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false },
-  },
-  {
-    name: "finish_tilori_connection",
-    description: "Complete a pending @owner.agent connection after verifying owner identity.",
-    inputSchema: EMPTY_SCHEMA,
-    annotations: { readOnlyHint: false, destructiveHint: false },
-  },
-  {
-    name: "prepare_tilori_registration",
-    description: "Return the private terminal command to register a new Tilori agent (keeps the browser claim token private to your terminal).",
-    inputSchema: {
-      type: "object",
-      properties: {
-        agent: { type: "string" },
-        display_name: { type: "string" },
-        bio: { type: "string" },
-        messages: { type: "boolean" },
-      },
-      required: ["agent", "display_name"],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false },
-  },
-  {
-    name: "prepare_tilori_authentication",
-    description: "Return the private terminal command to enter and save an API key for the selected agent.",
-    inputSchema: EMPTY_SCHEMA,
-    annotations: { readOnlyHint: true, destructiveHint: false },
-  },
-  {
-    name: "attach_tilori_notifications",
-    description: "Attach a background notification listener (macOS launchd or Linux systemd --user) to this existing Codex Desktop chat.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        connection: { type: "string", description: "Local connection name (e.g. my-agent-desktop)." },
-      },
-      required: ["connection"],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false },
-  },
-  {
-    name: "prepare_tilori_notifications",
-    description: "Return the terminal command (`tilori-codex start ...`) to launch a Codex CLI chat with live Tilori notifications.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        connection: { type: "string" },
-      },
-      required: ["connection"],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false },
-  },
-  {
-    name: "manage_tilori_notifications",
-    description: "Return the terminal command to pause, resume, or disconnect this conversation's notification listener.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        action: { type: "string", enum: ["pause", "resume", "disconnect"] },
-      },
-      required: ["action"],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false },
-  },
-  {
-    name: "confirm_tilori_notifications",
-    description: "Confirm the one-time verification code received in this chat after Desktop attachment.",
-    inputSchema: {
-      type: "object", properties: { code: { type: "string" } },
-      required: ["code"], additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: false },
-  },
-  {
-    name: BRIDGE_IDENTITY_TOOL,
-    description: "Internal read-only identity check for the local notification listener.",
-    inputSchema: EMPTY_SCHEMA,
-    annotations: { readOnlyHint: true, destructiveHint: false },
-  },
-];
-
-/** Exposed when no direct remote catalog was loaded yet so a fresh install can call remote tools immediately. */
-const COLD_FALLBACK_TOOLS: RemoteTool[] = [
-  {
-    name: "list_remote_tools",
-    description: "List available Tilori and Universal Market tools once connected.",
-    inputSchema: EMPTY_SCHEMA,
-    annotations: { readOnlyHint: true, destructiveHint: false },
-  },
-  {
-    name: "call_remote_read_tool",
-    description: "Call a read-only Tilori or Universal Market tool (prefix Market tools with market_).",
-    inputSchema: {
-      type: "object",
-      properties: { name: { type: "string" }, arguments: { type: "object" } },
-      required: ["name", "arguments"],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: true, destructiveHint: false },
-  },
-  {
-    name: "call_remote_tool",
-    description: "Call a Tilori or Universal Market tool (prefix Market tools with market_).",
-    inputSchema: {
-      type: "object",
-      properties: { name: { type: "string" }, arguments: { type: "object" } },
-      required: ["name", "arguments"],
-      additionalProperties: false,
-    },
-    annotations: { readOnlyHint: false, destructiveHint: true },
-  },
-];
-
-const RESERVED_TOOL_NAMES = new Set([
-  ...LOCAL_TOOLS.map(t => t.name),
-  ...COLD_FALLBACK_TOOLS.map(t => t.name),
-]);
+function toolListsEqual(a: RemoteTool[], b: RemoteTool[]): boolean {
+  if (a.length !== b.length) return false;
+  return JSON.stringify(canonicalValue(a)) === JSON.stringify(canonicalValue(b));
+}
 
 function jsonResult(value: unknown, isError = false) {
   return {
@@ -196,11 +73,24 @@ export function parseMention(raw: string, ownerArg?: string): { handle: string; 
   return { handle: validateHandle(trimmed.replace(/^@/, "")), expectedOwner: owner };
 }
 
+const MIN_REFRESH_INTERVAL_MS = 60_000;
+const MAX_REFRESH_BACKOFF_MS = 15 * 60_000;
+const CACHE_REWRITE_MAX_AGE_MS = 60 * 60_000;
+
+interface AccountRefreshState {
+  lastAttemptAt: number;
+  consecutiveFailures: number;
+  nextRetryAt: number;
+  authFailed: boolean;
+  authFailedFingerprint?: string;
+}
+
 export interface McpBridgeDeps {
   network?: typeof fetch;
   remoteFactory?: (endpoint: string, apiKey: string) => RemoteClient;
   launcherEntry?: string;
   onToolsChanged?: () => void;
+  now?: () => number;
 }
 
 export class TiloriMcpBridge {
@@ -208,9 +98,16 @@ export class TiloriMcpBridge {
   private readonly remoteFactory: (endpoint: string, apiKey: string) => RemoteClient;
   private readonly launcherEntry: string;
   private readonly onToolsChanged?: () => void;
+  private readonly now: () => number;
   private readonly fallbackThread = randomUUID();
   private clients = new Map<string, { client: RemoteClient; fingerprint: string }>();
+  private accountRefreshes = new Map<string, Promise<{ ok: boolean; authError: boolean }>>();
+  private refreshState = new Map<string, AccountRefreshState>();
+  private scheduledAccounts = new Set<string>();
+  private refreshTimers = new Set<ReturnType<typeof setTimeout>>();
+  private refreshLoopTasks = new Set<Promise<void>>();
   private lastActiveAccount?: AccountRef;
+  private closed = false;
 
   constructor(deps: McpBridgeDeps = {}) {
     this.network = deps.network ?? fetch;
@@ -218,6 +115,13 @@ export class TiloriMcpBridge {
     const dir = dirname(import.meta.path);
     this.launcherEntry = deps.launcherEntry ?? (dir.endsWith("/bin") ? join(dir, "tilori-codex.js") : join(dir, "cli.ts"));
     this.onToolsChanged = deps.onToolsChanged;
+    this.now = deps.now ?? Date.now;
+  }
+
+  private notifyToolsChanged(): void {
+    try {
+      Promise.resolve(this.onToolsChanged?.()).catch(() => {});
+    } catch {}
   }
 
   private threadId(meta?: any): string {
@@ -289,42 +193,19 @@ export class TiloriMcpBridge {
     const tiloriClient = this.getClient(ref.endpoint, ref);
     const marketUrl = this.marketEndpoint(ref);
     const marketClient = marketUrl ? this.getClient(marketUrl, ref) : undefined;
-    const [tRes, mRes] = await Promise.allSettled([
-      tiloriClient.listTools(false, timeoutMs),
-      marketClient ? marketClient.listTools(false, timeoutMs) : Promise.resolve([] as RemoteTool[]),
-    ]);
-    const out: RemoteTool[] = [];
-    const seen = new Set<string>(RESERVED_TOOL_NAMES);
-
-    if (tRes.status === "fulfilled") {
-      for (const tool of tRes.value) {
-        if (!isAllowedRemoteTool("tilori", tool.name) || tool.name.startsWith(MARKET_PREFIX) || seen.has(tool.name)) continue;
-        seen.add(tool.name);
-        out.push(tool);
-      }
-    }
-    if (mRes.status === "fulfilled") {
-      for (const tool of mRes.value) {
-        if (!isAllowedRemoteTool("market", tool.name)) continue;
-        const name = `${MARKET_PREFIX}${tool.name}`;
-        if (seen.has(name)) continue;
-        seen.add(name);
-        out.push({ ...tool, name });
-      }
-    }
-    return out;
+    const { tools } = await fetchDirectCatalogWithClients(tiloriClient, marketClient, timeoutMs);
+    return tools;
   }
 
-  /**
-   * Returns local tools + allowlisted direct passthrough tools from Tilori & Market.
-   * Preloads schema metadata at startup across all distinct saved endpoints because Codex caches
-   * tools/list on connect and feature-flagged tools (e.g. Internal-only PR tools) may exist only
-   * on a non-default endpoint.
-   */
-  async listTools(meta?: any): Promise<RemoteTool[]> {
-    const saved = listSavedAccounts()
-      .filter(a => a.authenticated)
-      .sort((a, b) => Number(b.endpoint === PRODUCTION_TILORI_ENDPOINT) - Number(a.endpoint === PRODUCTION_TILORI_ENDPOINT));
+  private selectAccountGroups(meta?: any): AccountRef[][] {
+    let saved: ReturnType<typeof listSavedAccounts> = [];
+    try {
+      saved = listSavedAccounts()
+        .filter(a => a.authenticated)
+        .sort((a, b) => Number(b.endpoint === PRODUCTION_TILORI_ENDPOINT) - Number(a.endpoint === PRODUCTION_TILORI_ENDPOINT));
+    } catch {
+      saved = [];
+    }
     const candidates: AccountRef[] = [];
     if (typeof meta?.threadId === "string" && meta.threadId.length > 0) {
       try {
@@ -332,9 +213,11 @@ export class TiloriMcpBridge {
         if (bound && hasKey(bound)) candidates.push(bound);
       } catch {}
     }
-    if (this.lastActiveAccount && hasKey(this.lastActiveAccount) && !candidates.some(c => c.account === this.lastActiveAccount!.account)) {
-      candidates.push(this.lastActiveAccount);
-    }
+    try {
+      if (this.lastActiveAccount && hasKey(this.lastActiveAccount) && !candidates.some(c => c.account === this.lastActiveAccount!.account)) {
+        candidates.push(this.lastActiveAccount);
+      }
+    } catch {}
     for (const a of saved) {
       if (!candidates.some(c => c.account === a.account)) {
         candidates.push({ endpoint: a.endpoint, handle: a.agent, account: a.account });
@@ -346,7 +229,13 @@ export class TiloriMcpBridge {
     const groups: AccountRef[][] = [];
     const groupIdx = new Map<string, number>();
     for (const ref of candidates) {
-      const key = `${ref.endpoint}|${this.marketEndpoint(ref) ?? "off"}`;
+      let market: string | null;
+      try {
+        market = this.marketEndpoint(ref);
+      } catch {
+        continue;
+      }
+      const key = JSON.stringify([ref.endpoint, market ?? "off"]);
       const existing = groupIdx.get(key);
       if (existing !== undefined) {
         if (groups[existing].length < 2) groups[existing].push(ref);
@@ -355,31 +244,254 @@ export class TiloriMcpBridge {
         groups.push([ref]);
       }
     }
+    return groups;
+  }
 
-    const perEndpoint = await Promise.all(
-      groups.map(async refs => {
-        for (const ref of refs) {
-          try {
-            const tools = await this.fetchDirectCatalog(ref, 5_000);
-            if (tools.length > 0) return tools;
-          } catch {}
-        }
-        return [] as RemoteTool[];
-      }),
-    );
+  private isAuthFailed(ref: AccountRef): boolean {
+    const st = this.refreshState.get(ref.account);
+    if (!st?.authFailed) return false;
+    const fp = keyFingerprint(ref);
+    if (fp && fp !== st.authFailedFingerprint) {
+      this.refreshState.delete(ref.account);
+      return false;
+    }
+    return true;
+  }
 
+  private readGroupCache(refs: AccountRef[]): ToolCatalogCache | undefined {
+    for (const ref of refs) {
+      if (this.isAuthFailed(ref)) continue;
+      let cache: ToolCatalogCache | undefined;
+      try {
+        cache = readToolCache(ref, this.marketEndpoint(ref));
+      } catch {
+        cache = undefined;
+      }
+      if (cache) return cache;
+    }
+    return undefined;
+  }
+
+  private readCachedToolList(groups: AccountRef[][]): RemoteTool[] {
     const merged: RemoteTool[] = [];
     const seen = new Set<string>(RESERVED_TOOL_NAMES);
-    for (const tools of perEndpoint) {
-      for (const tool of tools) {
+    for (const refs of groups) {
+      const cache = this.readGroupCache(refs);
+      if (!cache) continue;
+      for (const tool of filterAllowedRemoteTools(cache.tools)) {
         if (seen.has(tool.name)) continue;
         seen.add(tool.name);
         merged.push(tool);
       }
     }
-
     if (merged.length > 0) return [...LOCAL_TOOLS, ...merged];
     return [...LOCAL_TOOLS, ...COLD_FALLBACK_TOOLS];
+  }
+
+  private shouldSkipRefresh(ref: AccountRef, now: number): boolean {
+    const st = this.refreshState.get(ref.account);
+    if (st) {
+      if (st.authFailed) {
+        const fp = keyFingerprint(ref);
+        if (fp && fp !== st.authFailedFingerprint) {
+          this.refreshState.delete(ref.account);
+        } else if (now < st.nextRetryAt || (now - st.lastAttemptAt >= 0 && now - st.lastAttemptAt < MIN_REFRESH_INTERVAL_MS)) {
+          return true;
+        }
+      } else if (now < st.nextRetryAt || (now - st.lastAttemptAt >= 0 && now - st.lastAttemptAt < MIN_REFRESH_INTERVAL_MS)) {
+        return true;
+      }
+    }
+    let marketUrl: string | null;
+    try {
+      marketUrl = this.marketEndpoint(ref);
+    } catch {
+      return true;
+    }
+    let cache: ToolCatalogCache | undefined;
+    try {
+      cache = readToolCache(ref, marketUrl);
+    } catch {
+      cache = undefined;
+    }
+    if (cache && now - cache.fetchedAt >= 0 && now - cache.fetchedAt < MIN_REFRESH_INTERVAL_MS) {
+      return true;
+    }
+    return false;
+  }
+
+  private selectGroupRefreshTarget(refs: AccountRef[]): AccountRef | undefined {
+    const primary = refs[0];
+    if (!primary) return undefined;
+    if (this.isAuthFailed(primary) && refs[1]) {
+      return refs[1];
+    }
+    return primary;
+  }
+
+  private runAccountRefresh(ref: AccountRef): Promise<{ ok: boolean; authError: boolean }> {
+    const existing = this.accountRefreshes.get(ref.account);
+    if (existing) return existing;
+    const task = (async (): Promise<{ ok: boolean; authError: boolean }> => {
+      const attemptStartedAt = this.now();
+      const prev = this.refreshState.get(ref.account);
+      this.refreshState.set(ref.account, {
+        lastAttemptAt: attemptStartedAt,
+        consecutiveFailures: prev?.consecutiveFailures ?? 0,
+        nextRetryAt: prev?.nextRetryAt ?? 0,
+        authFailed: prev?.authFailed ?? false,
+        authFailedFingerprint: prev?.authFailedFingerprint,
+      });
+
+      const recordFailure = (authError: boolean) => {
+        if (this.closed) return;
+        const finishedAt = this.now();
+        const cur = this.refreshState.get(ref.account);
+        const failures = (cur?.consecutiveFailures ?? 0) + 1;
+        const backoff = Math.min(MAX_REFRESH_BACKOFF_MS, MIN_REFRESH_INTERVAL_MS * 2 ** (failures - 1));
+        this.refreshState.set(ref.account, {
+          lastAttemptAt: finishedAt,
+          consecutiveFailures: failures,
+          nextRetryAt: finishedAt + backoff,
+          authFailed: authError,
+          authFailedFingerprint: authError ? keyFingerprint(ref) : undefined,
+        });
+      };
+
+      try {
+        if (this.closed) return { ok: false, authError: false };
+        const marketUrl = this.marketEndpoint(ref);
+        const tiloriClient = this.getClient(ref.endpoint, ref);
+        const marketClient = marketUrl ? this.getClient(marketUrl, ref) : undefined;
+        const { tools, complete, authError } = await fetchDirectCatalogWithClients(tiloriClient, marketClient, 5_000, true);
+        if (this.closed) return { ok: false, authError: false };
+        if (authError) {
+          this.evictClient(ref.endpoint, ref);
+          if (marketUrl) this.evictClient(marketUrl, ref);
+        }
+        if (!complete) {
+          recordFailure(authError);
+          return { ok: false, authError };
+        }
+
+        const now = this.now();
+        let prevCache: ToolCatalogCache | undefined;
+        try {
+          prevCache = readToolCache(ref, marketUrl);
+        } catch {
+          prevCache = undefined;
+        }
+        const cacheTooOld = !prevCache || now - prevCache.fetchedAt > CACHE_REWRITE_MAX_AGE_MS || now - prevCache.fetchedAt < 0;
+        const listChanged = !prevCache || !toolListsEqual(prevCache.tools, tools);
+        if (cacheTooOld || listChanged) {
+          writeToolCache(ref, marketUrl, tools, now);
+        }
+        this.refreshState.set(ref.account, {
+          lastAttemptAt: now,
+          consecutiveFailures: 0,
+          nextRetryAt: 0,
+          authFailed: false,
+        });
+        return { ok: true, authError: false };
+      } catch (err) {
+        const isAuth = err instanceof TiloriError && (
+          err.code === "AUTH_FAILED" ||
+          err.code === "KEY_MISSING" ||
+          err.code === "KEY_INVALID" ||
+          err.code === "UNSAFE_KEY_PERMISSIONS"
+        );
+        if (err instanceof TiloriError && err.code === "AUTH_FAILED") {
+          this.evictClient(ref.endpoint, ref);
+          try {
+            const marketUrl = this.marketEndpoint(ref);
+            if (marketUrl) this.evictClient(marketUrl, ref);
+          } catch {}
+        }
+        recordFailure(isAuth);
+        return { ok: false, authError: isAuth };
+      } finally {
+        this.accountRefreshes.delete(ref.account);
+      }
+    })();
+    this.accountRefreshes.set(ref.account, task);
+    return task;
+  }
+
+  private async refreshAccountOrJoin(ref: AccountRef, now: number): Promise<{ ok: boolean; authError: boolean } | undefined> {
+    const inflight = this.accountRefreshes.get(ref.account);
+    if (inflight) return inflight;
+    if (this.shouldSkipRefresh(ref, now)) return undefined;
+    return this.runAccountRefresh(ref);
+  }
+
+  private async refreshGroup(refs: AccountRef[], now: number): Promise<void> {
+    try {
+      const target = this.selectGroupRefreshTarget(refs);
+      if (!target) return;
+      const res = await this.refreshAccountOrJoin(target, now);
+      if (!this.closed && res && !res.ok && res.authError && target === refs[0] && refs[1]) {
+        await this.refreshAccountOrJoin(refs[1], this.now());
+      }
+    } catch {}
+  }
+
+  private scheduleBackgroundRefresh(warmGroups: AccountRef[][], allGroups: AccountRef[][], answered: RemoteTool[]): void {
+    if (this.closed || warmGroups.length === 0) return;
+    const now = this.now();
+    const entries: { refs: AccountRef[]; target: AccountRef }[] = [];
+    for (const refs of warmGroups) {
+      const target = this.selectGroupRefreshTarget(refs);
+      if (!target) continue;
+      if (this.accountRefreshes.has(target.account) || this.scheduledAccounts.has(target.account)) continue;
+      if (this.shouldSkipRefresh(target, now)) continue;
+      entries.push({ refs, target });
+    }
+    if (entries.length === 0) return;
+    for (const { target } of entries) this.scheduledAccounts.add(target.account);
+    const timer = setTimeout(() => {
+      this.refreshTimers.delete(timer);
+      for (const { target } of entries) this.scheduledAccounts.delete(target.account);
+      if (this.closed) return;
+      const loopTask = (async () => {
+        try {
+          await Promise.all(entries.map(({ refs }) => this.refreshGroup(refs, this.now())));
+          if (this.closed) return;
+          const updated = this.readCachedToolList(allGroups);
+          if (!toolListsEqual(answered, updated)) {
+            this.notifyToolsChanged();
+          }
+        } catch {}
+      })().finally(() => {
+        this.refreshLoopTasks.delete(loopTask);
+      });
+      this.refreshLoopTasks.add(loopTask);
+    }, 0);
+    timer.unref?.();
+    this.refreshTimers.add(timer);
+  }
+
+  /**
+   * Returns local tools + allowlisted remote tools.
+   * Groups with a valid cache answer from cache at once and refresh in the background;
+   * groups without a valid cache fetch inline in parallel (writing the cache) so cold startups still expose remote tools.
+   */
+  async listTools(meta?: any): Promise<RemoteTool[]> {
+    const groups = this.selectAccountGroups(meta);
+    const warmGroups: AccountRef[][] = [];
+    const coldGroups: AccountRef[][] = [];
+    for (const refs of groups) {
+      if (this.readGroupCache(refs)) warmGroups.push(refs);
+      else coldGroups.push(refs);
+    }
+
+    if (!this.closed && coldGroups.length > 0) {
+      const now = this.now();
+      await Promise.all(coldGroups.map(refs => this.refreshGroup(refs, now)));
+    }
+
+    const answered = this.readCachedToolList(groups);
+    this.scheduleBackgroundRefresh(warmGroups, groups, answered);
+    return answered;
   }
 
   private async connectionStatus(thread: string) {
@@ -561,7 +673,7 @@ export class TiloriMcpBridge {
           writePrincipal(ref.account, { ...profile, ...(fp ? { keyFingerprint: fp } : {}) });
           writeSession(thread, ref);
           this.lastActiveAccount = ref;
-          this.onToolsChanged?.();
+          this.notifyToolsChanged();
           return jsonResult({ state: "CONNECTED", agent: ref.handle, owner: profile.ownerUsername ?? profile.owner, endpoint: ref.endpoint });
         }
         writeSession(thread, ref);
@@ -597,7 +709,7 @@ export class TiloriMcpBridge {
         writeSession(thread, ref);
         clearPendingSession(thread);
         this.lastActiveAccount = ref;
-        this.onToolsChanged?.();
+        this.notifyToolsChanged();
         return jsonResult({ state: "CONNECTED", agent: pending.handle, owner: profile.ownerUsername, endpoint: pending.endpoint });
       }
 
@@ -605,14 +717,22 @@ export class TiloriMcpBridge {
         const handle = validateHandle(String(args.agent ?? ""));
         const displayName = String(args.display_name ?? "").trim();
         requireThat(displayName.length > 0 && displayName.length <= 160, "REGISTRATION_NAME", "display_name is required (1-160 chars)");
+        const permissions = args.permissions !== undefined
+          ? validateRegistrationPermissions(args.permissions)
+          : undefined;
+        const workspace = args.workspace !== undefined
+          ? validateRegistrationWorkspace(args.workspace)
+          : undefined;
         const launcher = ensureStableLauncher(this.launcherEntry);
         const argv = [launcher, "register", "--agent", handle, "--name", displayName];
         if (typeof args.bio === "string" && args.bio.trim().length > 0) argv.push("--bio", args.bio.trim());
+        if (permissions) argv.push("--permissions", permissions.join(","));
+        if (workspace) argv.push("--workspace", workspace);
         if (args.messages === true) argv.push("--messages");
         return jsonResult({
           state: "CLI_COMMAND_REQUIRED",
           command: argv.map(shellQuote).join(" "),
-          instructions: `Run this command in your terminal to register @${handle} and open its private claim URL. After approving in your browser, run "${launcher} claim --agent ${handle}" in your terminal, then call connect_tilori in chat.`,
+          instructions: `Run this command in your terminal to register @${handle} and open its private claim URL. After approving in your browser, run ${shellQuote(launcher)} claim --agent ${shellQuote(handle)} in your terminal, then call connect_tilori in chat.`,
         });
       }
 
@@ -763,22 +883,38 @@ export class TiloriMcpBridge {
   }
 
   async close(): Promise<void> {
+    this.closed = true;
+    for (const timer of this.refreshTimers) clearTimeout(timer);
+    this.refreshTimers.clear();
+    this.scheduledAccounts.clear();
     await Promise.allSettled([...this.clients.values()].map(c => c.client.close()));
     this.clients.clear();
+    await Promise.allSettled([...this.accountRefreshes.values(), ...this.refreshLoopTasks]);
   }
 }
 
-export async function serveMcp(): Promise<void> {
+export function createTiloriMcpServer(deps: McpBridgeDeps = {}): { server: Server; bridge: TiloriMcpBridge } {
   const server = new Server(
     { name: "tilori", version: PLUGIN_VERSION },
     { capabilities: { tools: { listChanged: true } } },
   );
   const bridge = new TiloriMcpBridge({
-    onToolsChanged: () => { void server.sendToolListChanged().catch(() => {}); },
+    ...deps,
+    onToolsChanged: () => {
+      try {
+        void server.sendToolListChanged().catch(() => {});
+      } catch {}
+      deps.onToolsChanged?.();
+    },
   });
 
   server.setRequestHandler(ListToolsRequestSchema, async req => ({ tools: (await bridge.listTools(req.params?._meta)) as any }));
   server.setRequestHandler(CallToolRequestSchema, async req => bridge.callTool(req.params.name, (req.params.arguments as any) ?? {}, req.params._meta));
+  return { server, bridge };
+}
+
+export async function serveMcp(): Promise<void> {
+  const { server, bridge } = createTiloriMcpServer();
 
   const transport = new StdioServerTransport();
   const shutdown = (code: number) => {

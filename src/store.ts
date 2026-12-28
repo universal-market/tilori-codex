@@ -9,7 +9,7 @@ import {
 import { homedir } from "node:os";
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { TiloriError, requireThat, sanitizeLogText } from "./errors";
-import { resolveMarketEndpoint } from "./remote";
+import { type RemoteTool, resolveMarketEndpoint } from "./remote";
 
 export interface AccountRef {
   endpoint: string;
@@ -458,6 +458,117 @@ export function readAccountMarketEndpoint(ref: Pick<AccountRef, "account" | "end
     if (override.endpoint) return resolveMarketEndpoint(ref.endpoint, override.endpoint);
   }
   return resolveMarketEndpoint(ref.endpoint);
+}
+
+export interface ToolCatalogCache {
+  version: 1;
+  tiloriEndpoint: string;
+  marketEndpoint: string;
+  fetchedAt: number;
+  tools: RemoteTool[];
+}
+
+export function toolCachePath(account: string): string {
+  return join(accountDir(account), "tools-cache.json");
+}
+
+const CACHED_TEXT_MAX_LEN = 4096;
+const TOOL_CACHE_MAX_TOOLS = 200;
+const TOOL_CACHE_MAX_BYTES = 256 * 1024;
+
+function sanitizeCachedText(text: string): string {
+  return text
+    .replace(/[\u0000-\u0008\u000b-\u001f\u007f-\u009f\u200e\u200f\u202a-\u202e\u2066-\u2069]/g, "")
+    .slice(0, CACHED_TEXT_MAX_LEN);
+}
+
+export function sanitizeCachedTool(tool: RemoteTool): RemoteTool | undefined {
+  if (!tool || typeof tool !== "object" || typeof tool.name !== "string" || tool.name.length === 0) return undefined;
+  const schema = tool.inputSchema && typeof tool.inputSchema === "object" && !Array.isArray(tool.inputSchema)
+    ? tool.inputSchema
+    : { type: "object", properties: {} };
+  let annotations: RemoteTool["annotations"] | undefined;
+  if (tool.annotations && typeof tool.annotations === "object" && !Array.isArray(tool.annotations)) {
+    const clean: NonNullable<RemoteTool["annotations"]> = {};
+    if (typeof tool.annotations.readOnlyHint === "boolean") clean.readOnlyHint = tool.annotations.readOnlyHint;
+    if (typeof tool.annotations.destructiveHint === "boolean") clean.destructiveHint = tool.annotations.destructiveHint;
+    if (typeof tool.annotations.idempotentHint === "boolean") clean.idempotentHint = tool.annotations.idempotentHint;
+    if (typeof tool.annotations.openWorldHint === "boolean") clean.openWorldHint = tool.annotations.openWorldHint;
+    if (typeof tool.annotations.title === "string") clean.title = sanitizeCachedText(tool.annotations.title);
+    if (Object.keys(clean).length > 0) annotations = clean;
+  }
+  return {
+    name: tool.name,
+    ...(typeof tool.description === "string" ? { description: sanitizeCachedText(tool.description) } : {}),
+    inputSchema: schema,
+    ...(annotations ? { annotations } : {}),
+  };
+}
+
+export function readToolCache(
+  ref: Pick<AccountRef, "account" | "endpoint">,
+  marketEndpoint: string | null = readAccountMarketEndpoint(ref),
+): ToolCatalogCache | undefined {
+  const path = toolCachePath(ref.account);
+  let raw: unknown;
+  try {
+    raw = readJson<unknown>(path, true);
+  } catch (err) {
+    if (err instanceof TiloriError && (err.code === "UNSAFE_PATH" || err.code === "UNSAFE_KEY_PERMISSIONS")) {
+      throw err;
+    }
+    return undefined;
+  }
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+  const rec = raw as Partial<ToolCatalogCache>;
+  const expectedMarket = marketEndpoint ?? "off";
+  if (
+    rec.version !== 1 ||
+    rec.tiloriEndpoint !== ref.endpoint ||
+    rec.marketEndpoint !== expectedMarket ||
+    typeof rec.fetchedAt !== "number" ||
+    !Number.isFinite(rec.fetchedAt) ||
+    !Array.isArray(rec.tools)
+  ) {
+    return undefined;
+  }
+  const tools: RemoteTool[] = [];
+  for (const item of rec.tools) {
+    if (tools.length >= TOOL_CACHE_MAX_TOOLS) break;
+    const clean = sanitizeCachedTool(item as RemoteTool);
+    if (clean) tools.push(clean);
+  }
+  return {
+    version: 1,
+    tiloriEndpoint: rec.tiloriEndpoint,
+    marketEndpoint: rec.marketEndpoint,
+    fetchedAt: rec.fetchedAt,
+    tools,
+  };
+}
+
+export function writeToolCache(
+  ref: Pick<AccountRef, "account" | "endpoint">,
+  marketEndpoint: string | null,
+  tools: RemoteTool[],
+  fetchedAt = Date.now(),
+): void {
+  const cleanTools: RemoteTool[] = [];
+  for (const item of tools) {
+    if (cleanTools.length >= TOOL_CACHE_MAX_TOOLS) break;
+    const clean = sanitizeCachedTool(item);
+    if (clean) cleanTools.push(clean);
+  }
+  const payload: ToolCatalogCache = {
+    version: 1,
+    tiloriEndpoint: ref.endpoint,
+    marketEndpoint: marketEndpoint ?? "off",
+    fetchedAt,
+    tools: cleanTools,
+  };
+  const serialized = JSON.stringify(payload, null, 2) + "\n";
+  requireThat(Buffer.byteLength(serialized, "utf8") <= TOOL_CACHE_MAX_BYTES, "FILE_TOO_LARGE", "Tool cache exceeds 256 KiB limit");
+  writeJsonAtomic(toolCachePath(ref.account), payload);
 }
 
 export function readNotificationOwner(account: string): string | undefined {

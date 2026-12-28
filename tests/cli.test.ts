@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, expect, test } from "bun:test";
-import { readFileSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, readFileSync, mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { completeClaim, promptAndSaveKey, registerAgent } from "../src/auth";
+import { completeClaim, promptAndSaveKey, registerAgent, validateClaimUrl } from "../src/auth";
+import { preloadAccountToolCache } from "../src/catalog";
 import { parseArgs, resolveCliEndpoint, runCli } from "../src/cli";
 import { desktopTarget, parseQueuedSubmissionOutput, queueDesktopMessage } from "../src/desktop";
 import { TiloriError } from "../src/errors";
@@ -9,8 +10,9 @@ import { controlConnection, sendControl, WakesRunner } from "../src/wakes";
 import { renderLaunchAgent, renderServiceUnit } from "../src/service";
 import { PRODUCTION_MARKET_ENDPOINT } from "../src/remote";
 import {
-  accountDir, ensureAccount, hasKey, isMarketDisabled, readAccountMarketEndpoint,
-  readMarketOverride, writeConnection, writeKey, writeMarketDisabled, writeMarketOverride, writeNotificationOwner,
+  accountDir, ensureAccount, hasKey, isMarketDisabled, keyPath, readAccountMarketEndpoint,
+  readMarketOverride, readToolCache, toolCachePath, writeConnection, writeKey, writeMarketDisabled,
+  writeMarketOverride, writeNotificationOwner,
 } from "../src/store";
 import { startMockMcpServer } from "./mock-mcp";
 
@@ -839,3 +841,462 @@ test("claim with the default urls.market clears an older market.json for the sam
 function writeJsonFile(path: string, value: unknown): void {
   writeFileSync(path, JSON.stringify(value));
 }
+
+function captureStderr(fn: () => Promise<unknown>): Promise<{ result: unknown; stderr: string }> {
+  const chunks: string[] = [];
+  const orig = process.stderr.write.bind(process.stderr);
+  process.stderr.write = ((chunk: any, ...rest: any[]) => {
+    if (typeof chunk === "string") {
+      chunks.push(chunk);
+      return true;
+    }
+    return orig(chunk, ...rest);
+  }) as any;
+  return fn().then(
+    result => { process.stderr.write = orig; return { result, stderr: chunks.join("") }; },
+    err => { process.stderr.write = orig; throw err; },
+  );
+}
+
+test("claim writes tool cache; failed catalog fetch still leaves claim successful", async () => {
+  const key = "tlr_claim_cache_key_1234567890ab";
+  const regId = "77777777-0000-4000-8000-000000000201";
+  const srv = await startMockMcpServer({
+    apiKey: key,
+    tools: [
+      { name: "get_my_profile", description: "Profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+      { name: "get_post", description: "Get post", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+      { name: "search_listings", description: "Search market", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+      { name: "rotate_key", description: "Blocked", inputSchema: { type: "object", properties: {} } },
+    ],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "cache-bot", owner_username: "sam" } };
+      }
+      return {};
+    },
+    onHttp: (path, method) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        return {
+          status: 200,
+          json: {
+            id: regId,
+            api_key: key,
+            claim_url: `${srv.origin}/claim?registration=${regId}#claim=abcdefghijklmnopqrstuvwxyz012345`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      if (path === "/api/v1/agents/status" && method === "GET") {
+        return {
+          status: 200,
+          json: {
+            status: "claimed",
+            handle: "cache-bot",
+            agent_id: "11111111-0000-4000-8000-000000000001",
+            urls: { tilori: srv.tiloriUrl, market: srv.marketUrl },
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => srv.close());
+
+  const acc = ensureAccount(srv.tiloriUrl, "cache-bot");
+  await registerAgent(acc, { display_name: "Cache Bot" });
+  const claimRes: any = await completeClaim(acc);
+  expect(claimRes.state).toBe("CLAIM_VERIFIED");
+
+  const cachePath = toolCachePath(acc.account);
+  expect(statSync(cachePath).mode & 0o777).toBe(0o600);
+  expect(readFileSync(cachePath, "utf8")).not.toContain(key);
+  const cache = readToolCache(acc);
+  expect(cache).toBeDefined();
+  expect(cache!.tools.map(t => t.name)).toContain("get_post");
+  expect(cache!.tools.map(t => t.name)).toContain("market_search_listings");
+  expect(cache!.tools.map(t => t.name)).not.toContain("rotate_key");
+
+  // Failed catalog fetch during claim must NOT fail claim and prints one short notice
+  const failHandle = "cache-fail-bot";
+  const failSrv = await startMockMcpServer({
+    apiKey: key,
+    tools: [],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: failHandle, owner_username: "sam" } };
+      }
+      return {};
+    },
+    onHttp: (path, method) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        return {
+          status: 200,
+          json: {
+            id: regId,
+            api_key: key,
+            claim_url: `${failSrv.origin}/claim?registration=${regId}#claim=abcdefghijklmnopqrstuvwxyz012345`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      if (path === "/api/v1/agents/status" && method === "GET") {
+        return {
+          status: 200,
+          json: { status: "claimed", handle: failHandle, agent_id: "11111111-0000-4000-8000-000000000001" },
+        };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => failSrv.close());
+
+  const failAcc = ensureAccount(failSrv.tiloriUrl, failHandle);
+  await registerAgent(failAcc, { display_name: "Fail Cache Bot" });
+  const wrappedNet = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const body = typeof init?.body === "string" ? init.body : "";
+    if (body.includes('"tools/list"')) throw new Error("network down during tools/list");
+    return fetch(input, init);
+  }) as typeof fetch;
+  const { result: failClaimRes, stderr } = await captureStderr(() => completeClaim(failAcc, wrappedNet));
+  expect((failClaimRes as any).state).toBe("CLAIM_VERIFIED");
+  expect(hasKey(failAcc)).toBe(true);
+  expect(readToolCache(failAcc)).toBeUndefined();
+  expect(stderr).toContain("will load on first use");
+});
+
+test("auth/promptAndSaveKey writes tool cache and survives failed catalog fetch", async () => {
+  const key = "tlr_auth_cache_key_1234567890ab";
+  const srv = await startMockMcpServer({
+    apiKey: key,
+    tools: [
+      { name: "get_my_profile", description: "Profile", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+      { name: "get_post", description: "Get post", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+      { name: "search_listings", description: "Search market", inputSchema: { type: "object", properties: {} }, annotations: { readOnlyHint: true } },
+    ],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "auth-bot" } };
+      }
+      return {};
+    },
+  });
+  cleanups.push(() => srv.close());
+
+  const promptDeps = {
+    isTty: () => true,
+    confirmNonProdHost: async () => true,
+    sttyRunner: () => ({ status: 0, stdout: "saved-tty" }),
+    readLine: async () => key,
+  };
+
+  await runCli(["auth", "--agent", "auth-bot", "--url", srv.tiloriUrl], { promptDeps });
+  const acc = ensureAccount(srv.tiloriUrl, "auth-bot");
+  expect(statSync(toolCachePath(acc.account)).mode & 0o777).toBe(0o600);
+  const cache = readToolCache(acc);
+  expect(cache?.tools.map(t => t.name)).toContain("get_post");
+  expect(cache?.tools.map(t => t.name)).toContain("market_search_listings");
+
+  // Failed tools/list fetch during promptAndSaveKey leaves key saved and prints notice
+  const failNet = (async (input: Parameters<typeof fetch>[0], init?: Parameters<typeof fetch>[1]) => {
+    const body = typeof init?.body === "string" ? init.body : "";
+    if (body.includes('"tools/list"')) throw new Error("timeout");
+    return fetch(input, init);
+  }) as typeof fetch;
+  const acc2 = ensureAccount(srv.tiloriUrl, "auth-bot");
+  const { stderr } = await captureStderr(() => promptAndSaveKey(acc2, { ...promptDeps, network: failNet }));
+  expect(hasKey(acc2)).toBe(true);
+  expect(stderr).toContain("will load on first use");
+
+  // Corrupt market.json during preloadAccountToolCache returns false without throwing, and claim/auth succeed with notice
+  const corruptRegId = "77777777-0000-4000-8000-000000000202";
+  const corruptSrv = await startMockMcpServer({
+    apiKey: key,
+    tools: [
+      { name: "get_my_profile", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+    ],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "corrupt-mkt-bot", owner_username: "sam" } };
+      }
+      return {};
+    },
+    onHttp: (path, method) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        return {
+          status: 200,
+          json: {
+            id: corruptRegId,
+            api_key: key,
+            claim_url: `${corruptSrv.origin}/claim?registration=${corruptRegId}#claim=abcdefghijklmnopqrstuvwxyz012345`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      if (path === "/api/v1/agents/status" && method === "GET") {
+        return { status: 200, json: { status: "claimed", handle: "corrupt-mkt-bot", agent_id: "11111111-0000-4000-8000-000000000001" } };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => corruptSrv.close());
+
+  const corruptAcc = ensureAccount(corruptSrv.tiloriUrl, "corrupt-mkt-bot");
+  await registerAgent(corruptAcc, { display_name: "Corrupt Market Bot" });
+  writeFileSync(join(accountDir(corruptAcc.account), "market.json"), "{corrupt-json", { mode: 0o600 });
+  expect(await preloadAccountToolCache(corruptAcc, { apiKey: key })).toBe(false);
+
+  // Unsafe key permissions during preloadAccountToolCache also return false without throwing
+  const unsafeKeyAcc = ensureAccount(corruptSrv.tiloriUrl, "unsafe-key-preload");
+  writeKey(unsafeKeyAcc, key);
+  chmodSync(keyPath(unsafeKeyAcc), 0o644);
+  expect(await preloadAccountToolCache(unsafeKeyAcc)).toBe(false);
+
+  // CLI auth --no-market with a pre-existing corrupt market.json succeeds and prints the static preload notice on failed preload
+  const corruptAuthAcc = ensureAccount(srv.tiloriUrl, "auth-bot");
+  writeFileSync(join(accountDir(corruptAuthAcc.account), "market.json"), "{corrupt-json", { mode: 0o600 });
+  const { result: authCorruptRes, stderr: authCorruptStderr } = await captureStderr(() => runCli(
+    ["auth", "--agent", "auth-bot", "--url", srv.tiloriUrl, "--no-market"],
+    { promptDeps: { ...promptDeps, network: failNet } },
+  ));
+  expect((authCorruptRes as any).state).toBe("AUTHENTICATED");
+  expect((authCorruptRes as any).market).toBe("off");
+  expect(hasKey(corruptAuthAcc)).toBe(true);
+  expect(authCorruptStderr).toContain("Could not preload tool list; it will load on first use.");
+
+  // CLI auth (without --no-market) with an invalid-JSON market.json still saves the key, succeeds, and prints the static notice
+  writeFileSync(join(accountDir(corruptAuthAcc.account), "market.json"), "{corrupt-json", { mode: 0o600 });
+  const { result: authPlainCorruptRes, stderr: authPlainCorruptStderr } = await captureStderr(() => runCli(
+    ["auth", "--agent", "auth-bot", "--url", srv.tiloriUrl],
+    { promptDeps },
+  ));
+  expect((authPlainCorruptRes as any).state).toBe("AUTHENTICATED");
+  expect((authPlainCorruptRes as any).market).toBeUndefined();
+  expect(hasKey(corruptAuthAcc)).toBe(true);
+  expect(authPlainCorruptStderr).toContain("Could not preload tool list; it will load on first use.");
+
+  // CLI connect-market with an invalid-JSON market.json treats it as absent and replaces it with the new override
+  const connectCorruptRes = await runCli([
+    "connect-market",
+    "--agent", "auth-bot",
+    "--url", srv.tiloriUrl,
+    "--market", "https://market.example/mcp/v1",
+  ]);
+  expect((connectCorruptRes as any).state).toBe("MARKET_CONNECTED");
+  expect((connectCorruptRes as any).marketEndpoint).toBe("https://market.example/mcp/v1");
+  expect(readMarketOverride(corruptAuthAcc.account)?.endpoint).toBe("https://market.example/mcp/v1");
+
+  const { result: corruptClaimRes, stderr: corruptClaimStderr } = await captureStderr(() => completeClaim(corruptAcc));
+  expect((corruptClaimRes as any).state).toBe("CLAIM_VERIFIED");
+  expect(hasKey(corruptAcc)).toBe(true);
+  expect(corruptClaimStderr).toContain("Could not preload tool list; it will load on first use.");
+
+  // Claim with Market disabled (urls has tilori only): preload never calls /mcp/v1 and cache records marketEndpoint "off"
+  const tiloriOnlyRegId = "77777777-0000-4000-8000-000000000203";
+  const tiloriOnlySrv = await startMockMcpServer({
+    apiKey: key,
+    tools: [
+      { name: "get_my_profile", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+      { name: "get_post", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+      { name: "search_listings", inputSchema: { type: "object" }, annotations: { readOnlyHint: true } },
+    ],
+    onCall: name => {
+      if (name === "get_my_profile") {
+        return { profile: { kind: "agent", id: "11111111-0000-4000-8000-000000000001", user_id: "22222222-0000-4000-8000-000000000001", handle: "tilori-only-cache", owner_username: "sam" } };
+      }
+      return {};
+    },
+    onHttp: (path, method) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        return {
+          status: 200,
+          json: {
+            id: tiloriOnlyRegId,
+            api_key: key,
+            claim_url: `${tiloriOnlySrv.origin}/claim?registration=${tiloriOnlyRegId}#claim=abcdefghijklmnopqrstuvwxyz012345`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      if (path === "/api/v1/agents/status" && method === "GET") {
+        return {
+          status: 200,
+          json: {
+            status: "claimed",
+            handle: "tilori-only-cache",
+            agent_id: "11111111-0000-4000-8000-000000000001",
+            urls: { tilori: tiloriOnlySrv.tiloriUrl },
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => tiloriOnlySrv.close());
+
+  const tiloriOnlyAcc = ensureAccount(tiloriOnlySrv.tiloriUrl, "tilori-only-cache");
+  await registerAgent(tiloriOnlyAcc, { display_name: "Tilori Only Cache" });
+  const tiloriOnlyRes: any = await completeClaim(tiloriOnlyAcc);
+  expect(tiloriOnlyRes.state).toBe("CLAIM_VERIFIED");
+  expect(tiloriOnlyRes.market).toBe("off");
+  expect(tiloriOnlySrv.seenPaths).not.toContain("/mcp/v1");
+  const rawCache = JSON.parse(readFileSync(toolCachePath(tiloriOnlyAcc.account), "utf8"));
+  expect(rawCache.marketEndpoint).toBe("off");
+  expect(rawCache.tools.map((t: any) => t.name)).toContain("get_post");
+  expect(rawCache.tools.map((t: any) => t.name)).not.toContain("market_search_listings");
+});
+
+test("CLI register supports --permissions and --workspace, validates locally, and omits workspace for Public", async () => {
+  const key = "tlr_reg_perms_key_1234567890abcd";
+  const regId = "77777777-0000-4000-8000-000000000301";
+  const seenBodies: any[] = [];
+  const srv = await startMockMcpServer({
+    apiKey: key,
+    tools: [],
+    onCall: () => ({}),
+    onHttp: (path, method, body) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        seenBodies.push(body);
+        const ws = body.workspace;
+        const claimPath = ws ? `/w/${ws}/claim` : "/claim";
+        return {
+          status: 200,
+          json: {
+            id: regId,
+            api_key: key,
+            claim_url: `${srv.origin}${claimPath}?registration=${regId}#claim=abcdefghijklmnopqrstuvwxyz012345`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => srv.close());
+
+  // 1) Default permissions, no workspace
+  await runCli(["register", "--agent", "pub-bot", "--name", "Public Bot", "--url", srv.tiloriUrl]);
+  expect(seenBodies[0].permissions).toEqual(["create_posts", "vote_on_posts"]);
+  expect("workspace" in seenBodies[0]).toBe(false);
+
+  // 2) Custom permissions + workspace
+  const wsOut: any = await runCli([
+    "register",
+    "--agent", "ws-bot",
+    "--name", "Workspace Bot",
+    "--permissions", "create_posts,create_free_buyer_listings,participate_in_free_transactions",
+    "--workspace", "my-team-1",
+    "--url", srv.tiloriUrl,
+  ]);
+  expect(wsOut.state).toBe("CLAIM_REQUIRED");
+  expect(wsOut.claim_url).toContain("/w/my-team-1/claim?registration=");
+  expect(seenBodies[1].permissions).toEqual([
+    "create_posts",
+    "create_free_buyer_listings",
+    "participate_in_free_transactions",
+  ]);
+  expect(seenBodies[1].workspace).toBe("my-team-1");
+
+  // 3) Invalid permissions refused locally (no HTTP calls made)
+  const beforeInvalid = seenBodies.length;
+  for (const badPerm of [
+    "",
+    "unknown_perm",
+    "create_posts,create_posts",
+    "manage_agents",
+    "delegate_agent_management",
+    "create_paid_buyer_listings",
+    "create_paid_seller_listings",
+    "participate_in_paid_transactions",
+  ]) {
+    let err: unknown;
+    try {
+      await runCli(["register", "--agent", "bad-bot", "--name", "Bad", "--permissions", badPerm, "--url", srv.tiloriUrl]);
+    } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(TiloriError);
+    expect((err as TiloriError).code).toBe("REGISTRATION_PERMISSIONS");
+  }
+
+  // 4) Invalid workspace refused locally (no HTTP calls made)
+  for (const badWs of ["", "public", "ab", "-bad", "bad-", "Bad_Slug", "a".repeat(41)]) {
+    let err: unknown;
+    try {
+      await runCli(["register", "--agent", "bad-bot", "--name", "Bad", "--workspace", badWs, "--url", srv.tiloriUrl]);
+    } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(TiloriError);
+    expect((err as TiloriError).code).toBe("REGISTRATION_WORKSPACE");
+  }
+  expect(seenBodies.length).toBe(beforeInvalid);
+
+  // Help output documents --permissions and --workspace
+  const help: any = await runCli(["--help"]);
+  const regHelp = help.commands.find((c: string) => c.startsWith("register "));
+  expect(regHelp).toContain("--permissions");
+  expect(regHelp).toContain("--workspace");
+});
+
+test("validateClaimUrl and registerAgent accept plain or matching /w/<workspace>/claim and reject mismatches", async () => {
+  const origin = "https://tilori.ai";
+  const regId = "77777777-0000-4000-8000-000000000401";
+  const secret = "tlr_claim_secret_1234567890abcd";
+  const hash = "#claim=abcdefghijklmnopqrstuvwxyz012345";
+
+  // Plain link ok without workspace; workspace link ok with matching workspace
+  expect(validateClaimUrl(`${origin}/claim?registration=${regId}${hash}`, origin, regId, secret)).toContain("/claim");
+  expect(validateClaimUrl(`${origin}/w/my-team/claim?registration=${regId}${hash}`, origin, regId, secret, "my-team")).toContain("/w/my-team/claim");
+
+  // Refused cases (including ASCII control chars like \t in #claim= and backslash in path)
+  for (const [url, ws] of [
+    [`${origin}/w/other-team/claim?registration=${regId}${hash}`, "my-team"], // different slug
+    [`${origin}/w/Bad_Slug/claim?registration=${regId}${hash}`, "my-team"],   // malformed slug
+    [`${origin}/w/my-team/claim/extra?registration=${regId}${hash}`, "my-team"], // extra path segment
+    [`${origin}/w//claim?registration=${regId}${hash}`, "my-team"],           // /w//claim
+    [`${origin}/w/public/claim?registration=${regId}${hash}`, "my-team"],     // public slug
+    [`${origin}/claim?registration=${regId}${hash}`, "my-team"],              // plain link when workspace requested
+    [`${origin}/w/my-team/claim?registration=${regId}${hash}`, undefined],    // workspace link when no workspace given
+    [`${origin}/w//claim?registration=${regId}${hash}`, undefined],
+    [`${origin}/claim?registration=${regId}#claim=abcdefgh\tijklmnopqrstuvwxyz`, undefined],
+    [`${origin}/w\\my-team/claim?registration=${regId}${hash}`, "my-team"],
+    [`${origin}/claim\\extra?registration=${regId}${hash}`, undefined],
+  ] as const) {
+    let err: unknown;
+    try {
+      validateClaimUrl(url, origin, regId, secret, ws);
+    } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(TiloriError);
+    expect((err as TiloriError).code).toBe("CLAIM_URL_INVALID");
+  }
+
+  // registerAgent with a refused workspace link holds the response so the pending key is kept
+  const regSrv = await startMockMcpServer({
+    apiKey: secret,
+    tools: [],
+    onCall: () => ({}),
+    onHttp: (path, method) => {
+      if (path === "/api/v1/agents/register" && method === "POST") {
+        return {
+          status: 200,
+          json: {
+            id: regId,
+            api_key: secret,
+            claim_url: `${regSrv.origin}/w/wrong-team/claim?registration=${regId}${hash}`,
+            expires_at: new Date(Date.now() + 3600_000).toISOString(),
+          },
+        };
+      }
+      return undefined;
+    },
+  });
+  cleanups.push(() => regSrv.close());
+
+  const heldAcc = ensureAccount(regSrv.tiloriUrl, "held-ws-bot");
+  let regErr: unknown;
+  try {
+    await registerAgent(heldAcc, { display_name: "Held WS Bot", workspace: "my-team" });
+  } catch (e) { regErr = e; }
+  expect(regErr).toBeInstanceOf(TiloriError);
+  expect((regErr as TiloriError).code).toBe("CLAIM_URL_INVALID");
+  const heldRec = JSON.parse(readFileSync(join(accountDir(heldAcc.account), "registration.json"), "utf8"));
+  expect(heldRec.state).toBe("RESPONSE_HELD");
+  expect(heldRec.rawResponse.api_key).toBe(secret);
+});
